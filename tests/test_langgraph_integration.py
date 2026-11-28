@@ -113,6 +113,7 @@ class _Harness:
             acceptance_criteria=("The fixed validation command succeeds",),
             allowed_paths=("src/",),
             validation_commands=(("/usr/bin/true",),),
+            test_first_exception_reason="Synthetic runtime fixture isolates checkpoint and review behavior.",
         )
         digest = task_scope_digest(base)
         self.task = replace(base, approved=True, approved_action_digest=digest)
@@ -125,6 +126,10 @@ class _Harness:
                 "acceptance_criteria": list(self.task.acceptance_criteria),
                 "allowed_paths": list(self.task.allowed_paths),
                 "validation_commands": [list(command) for command in self.task.validation_commands],
+                "test_paths": list(self.task.test_paths),
+                "test_first_command": list(self.task.test_first_command),
+                "expected_red_marker": self.task.expected_red_marker,
+                "test_first_exception_reason": self.task.test_first_exception_reason,
                 "approved": True,
                 "approved_action_digest": digest,
                 "paid_model_calls_allowed": False,
