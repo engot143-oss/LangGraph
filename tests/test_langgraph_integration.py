@@ -458,43 +458,64 @@ class LangGraphIntegrationTests(unittest.TestCase):
 
         self.assertEqual(harness.backend.calls, [WorkerRole.INVESTIGATOR, WorkerRole.TEST_AUTHOR])
 
-    def test_builder_cannot_change_test_author_scope(self):
+    def test_builder_rejects_mixed_patch_without_workspace_mutation(self):
         from glow_independence.workflow import GraphBuildError
 
-        harness = self.make_harness(patches=(TEST_EDIT_PATCH,), exit_codes=(1,))
-        tdd_task = replace(
-            harness.task,
-            allowed_paths=("src/", "tests/"),
-            test_paths=("tests/",),
-            test_first_command=("/usr/bin/python3", "-m", "unittest", "discover", "-s", "tests"),
-            expected_red_marker="RED_EXPECTED",
-            test_first_exception_reason=None,
-            approved=False,
-            approved_action_digest=None,
-        )
-        digest = task_scope_digest(tdd_task)
-        harness.task = replace(tdd_task, approved=True, approved_action_digest=digest)
-        harness.task_state["task"].update({
-            "allowed_paths": list(harness.task.allowed_paths),
-            "test_paths": list(harness.task.test_paths),
-            "test_first_command": list(harness.task.test_first_command),
-            "expected_red_marker": harness.task.expected_red_marker,
-            "test_first_exception_reason": None,
-            "approved_action_digest": digest,
-        })
+        for builder_patch in (MIXED_ALLOWED_FIRST, MIXED_FORBIDDEN_FIRST):
+            with self.subTest(builder_patch=builder_patch[:40]):
+                harness = self.make_harness(patches=(builder_patch,), exit_codes=(1,))
+                configure_tdd_task(harness)
+                snapshots = []
+                original_apply = harness.workspace_manager.apply_patch
 
-        with self.assertRaisesRegex(GraphBuildError, "overlaps test-author scope"):
-            harness.graph.invoke(harness.task_state, harness.config)
+                def capture_test_author_result(workspace, patch_text, allowed_paths):
+                    changed = original_apply(workspace, patch_text, allowed_paths)
+                    if patch_text == TEST_PATCH:
+                        snapshots.append((
+                            workspace.path,
+                            changed,
+                            workspace_snapshot(workspace.path),
+                        ))
+                    return changed
 
-        self.assertEqual(
-            harness.backend.calls,
-            [WorkerRole.INVESTIGATOR, WorkerRole.TEST_AUTHOR, WorkerRole.BUILDER],
-        )
-        workspace_dirs = list(harness.workspace_root.iterdir())
-        self.assertEqual(len(workspace_dirs), 1)
-        test_file = workspace_dirs[0] / "tests" / "test_sample.py"
-        self.assertIn("# RED_EXPECTED", test_file.read_text(encoding="utf-8"))
-        self.assertNotIn("modified by builder", test_file.read_text(encoding="utf-8"))
+                harness.workspace_manager.apply_patch = capture_test_author_result
+                with self.assertRaisesRegex(GraphBuildError, "overlaps test-author scope"):
+                    harness.graph.invoke(harness.task_state, harness.config)
+
+                self.assertEqual(len(snapshots), 1)
+                workspace_path, before_changed, before_snapshot = snapshots[0]
+                workspace = harness.workspace_manager.resolve(
+                    workspace_path.name, harness.repo,
+                    subprocess.run(["git", "-C", str(harness.repo), "rev-parse", "HEAD"],
+                                   check=True, capture_output=True, text=True).stdout.strip(),
+                    harness.task.task_id,
+                )
+                self.assertEqual(harness.workspace_manager.changed_paths(workspace), before_changed)
+                self.assertEqual(workspace_snapshot(workspace.path), before_snapshot)
+
+    def test_test_author_rejects_mixed_patch_without_workspace_mutation(self):
+        from glow_independence.workflow import GraphBuildError
+
+        for test_patch in (TEST_AUTHOR_MIXED_ALLOWED_FIRST, TEST_AUTHOR_MIXED_FORBIDDEN_FIRST):
+            with self.subTest(test_patch=test_patch[:40]):
+                harness = self.make_harness(test_patch=test_patch)
+                configure_tdd_task(harness)
+                with self.assertRaisesRegex(GraphBuildError, "outside approved scope"):
+                    harness.graph.invoke(harness.task_state, harness.config)
+
+                workspace_paths = list(harness.workspace_root.iterdir())
+                self.assertEqual(len(workspace_paths), 1)
+                base = subprocess.run(
+                    ["git", "-C", str(harness.repo), "rev-parse", "HEAD"],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip()
+                workspace = harness.workspace_manager.resolve(
+                    workspace_paths[0].name, harness.repo, base, harness.task.task_id,
+                )
+                self.assertEqual(harness.workspace_manager.changed_paths(workspace), ())
+                self.assertEqual(workspace_snapshot(workspace.path), {
+                    "src/sample.py": hashlib.sha256(b"def value():\\n    return 1\\n").hexdigest(),
+                })
 
     def test_checkpoint_survives_reopen_and_matching_review_completes_once(self):
         harness = self.make_harness()
