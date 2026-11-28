@@ -11,7 +11,8 @@ from .models import TaskSpec, WorkerResult, WorkerRole
 
 BUILTIN_SKILLS = {
     "investigator": """Inspect the supplied repository context and bug report. Return observed facts, hypotheses labeled as such, reproduction ideas, relevant file paths, and unresolved questions. Do not edit files or execute repository code.""",
-    "builder": """Implement only the approved bug fix. Return a unified diff, explain the root cause as observation or inference, and map changes to acceptance criteria. Do not modify tests to weaken them or expand scope.""",
+    "test_author": """Write or update only the approved tests that capture the reported bug. Return a unified diff limited to approved test_paths. Do not edit implementation files or weaken unrelated assertions. The test-first command must fail with the exact expected red marker before any builder runs.""",
+    "builder": """Implement only the approved bug fix after the approved test-first check has failed for the expected reason. Return a unified diff limited to approved non-test paths, explain the root cause as observation or inference, and map changes to acceptance criteria. Never modify the tests authored for this task.""",
 }
 
 
@@ -86,8 +87,8 @@ def execute_worker(
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("worker result summary is required")
     patch = raw.get("patch")
-    if role == WorkerRole.BUILDER and not isinstance(patch, str):
-        raise ValueError("builder must return a patch string")
+    if role in {WorkerRole.TEST_AUTHOR, WorkerRole.BUILDER} and not isinstance(patch, str):
+        raise ValueError(f"{role.value} must return a patch string")
     return WorkerResult(
         worker_id=worker_id,
         task_id=task.task_id,

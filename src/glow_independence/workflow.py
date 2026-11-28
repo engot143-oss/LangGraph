@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from typing import Annotated, Any, TypedDict
+from pathlib import Path
+import re
 from uuid import uuid4
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -15,6 +17,62 @@ from .registry import RegistryError, TaskRegistry
 from .sandbox import BubblewrapSandbox
 from .workspace import WorkspaceManager
 from .workers import NoModelBackend, WorkerBackend, WorkerFactory, execute_worker
+
+
+def classify_expected_red(result: Any, expected_marker: str) -> dict[str, Any]:
+    """Classify a completed unittest run; a marker alone is never red evidence."""
+    base = {
+        "test_outcome": "UNKNOWN",
+        "execution_status": "COMPLETED",
+        "expected_red_verified": False,
+        "reason": "MALFORMED_TEST_RESULTS",
+    }
+    if result.timed_out:
+        return {**base, "execution_status": "TIMED_OUT", "reason": "EXECUTION_TIMED_OUT"}
+    if result.output_truncated:
+        return {**base, "execution_status": "TRUNCATED", "reason": "OUTPUT_TRUNCATED"}
+
+    output = result.stdout + "\n" + result.stderr
+    ran = re.search(r"(?m)^Ran (\d+) tests? in [0-9.]+s\s*$", output)
+    if ran is None:
+        return base
+    test_count = int(ran.group(1))
+    summary = re.search(r"(?m)^(OK(?: \([^\n]+\))?|FAILED \([^\n]+\))\s*$", output)
+    if test_count < 1 or summary is None:
+        return base
+
+    summary_text = summary.group(1)
+    if result.exit_code == 0:
+        if summary_text.startswith("OK"):
+            return {**base, "test_outcome": "PASSED", "reason": "TESTS_PASSED"}
+        return base
+    if not summary_text.startswith("FAILED "):
+        return base
+
+    failures = re.search(r"failures=(\d+)", summary_text)
+    errors = re.search(r"errors=(\d+)", summary_text)
+    fail_sections = list(re.finditer(r"(?m)^FAIL: [^\n]+\n", output))
+    error_sections = re.search(r"(?m)^ERROR: ", output)
+    if (failures is None or int(failures.group(1)) != 1
+            or (errors is not None and int(errors.group(1)) != 0)
+            or len(fail_sections) != 1 or error_sections is not None):
+        return {**base, "test_outcome": "FAILED", "reason": "UNRELATED_OR_INFRASTRUCTURE_FAILURE"}
+
+    section_start = fail_sections[0].end()
+    section_end = ran.start()
+    failure_body = output[section_start:section_end]
+    assertion_lines = [
+        line for line in failure_body.splitlines()
+        if "AssertionError" in line
+    ]
+    if not any(expected_marker in line for line in assertion_lines):
+        return {**base, "test_outcome": "FAILED", "reason": "EXPECTED_MARKER_NOT_IN_ASSERTION"}
+    return {
+        "test_outcome": "FAILED",
+        "execution_status": "COMPLETED",
+        "expected_red_verified": True,
+        "reason": "EXPECTED_ASSERTION_FAILURE",
+    }
 
 
 def _append_unique(left: list[dict[str, Any]] | None, right: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -49,6 +107,7 @@ class MissionState(TypedDict, total=False):
     base_revision: str
     repository_context: dict[str, str]
     checks: list[dict[str, Any]]
+    red_test: dict[str, Any]
 
 
 class GraphBuildError(RuntimeError):
@@ -63,6 +122,12 @@ def task_from_state(state: MissionState) -> TaskSpec:
         raw["acceptance_criteria"] = tuple(raw["acceptance_criteria"])
     if "allowed_paths" in raw:
         raw["allowed_paths"] = tuple(raw["allowed_paths"])
+    if "test_paths" in raw:
+        raw["test_paths"] = tuple(raw["test_paths"])
+    if "test_first_command" in raw:
+        raw["test_first_command"] = tuple(raw["test_first_command"])
+    if "validation_commands" in raw:
+        raw["validation_commands"] = tuple(tuple(command) for command in raw["validation_commands"])
     return TaskSpec(**raw)
 
 
@@ -90,15 +155,24 @@ def create_graph(
 
     def preflight(state: MissionState) -> dict[str, Any]:
         task = task_from_state(state)
+        task.validate()
+        observed_source_identity = workspace_manager.source_identity(task.repository_path)
+        if observed_source_identity != task.source_identity:
+            raise GraphBuildError("source identity changed since task approval")
         scope_digest = task_scope_digest(task)
         verified_authorization = authority.authorize(task, scope_digest)
         controller.preflight(task, authorization=verified_authorization)
         expected_spec = {
             "bug_report": task.bug_report,
             "repository_path": str(task.repository_path.resolve()),
+            "source_identity": task.source_identity,
             "acceptance_criteria": list(task.acceptance_criteria),
             "allowed_paths": list(task.allowed_paths),
             "validation_commands": [list(command) for command in task.validation_commands],
+            "test_paths": list(task.test_paths),
+            "test_first_command": list(task.test_first_command),
+            "expected_red_marker": task.expected_red_marker,
+            "test_first_exception_reason": task.test_first_exception_reason,
             "scope_digest": scope_digest,
         }
         try:
@@ -124,7 +198,9 @@ def create_graph(
             registry.transition_task(task.task_id, TaskStatus.BLOCKED, version)
             return {"task_state": TaskStatus.BLOCKED.value, "error": f"sandbox unavailable: {reason}",
                     "events": [{"event_id": f"{task.task_id}:sandbox-blocked", "kind": "sandbox_blocked"}]}
-        workspace = workspace_manager.create(task.repository_path, task.task_id)
+        workspace = workspace_manager.create(
+            task.repository_path, task.task_id, expected_source_identity=task.source_identity
+        )
         repo_context = workspace_manager.collect_context(workspace, task.allowed_paths)
         return {"task_state": TaskStatus.IN_PROGRESS.value, "task_version": version,
                 "workspace_id": workspace.workspace_id, "base_revision": workspace.base_revision,
@@ -148,12 +224,14 @@ def create_graph(
         active, total = registry.worker_counts()
         worker_id, role, skill = workers.create(WorkerRole.INVESTIGATOR, active=active, total_allocated=total,
                                                 depth=task.depth, worker_id=f"{state['attempt_id']}:investigator")
-        registry.create_worker(worker_id, state["attempt_id"], role.value,
-                               max_concurrent=controller.limits.max_concurrent_workers,
-                               max_total=controller.limits.max_worker_instances)
+        worker_id = registry.create_worker(
+            worker_id, state["attempt_id"], role.value,
+            max_concurrent=controller.limits.max_concurrent_workers,
+            max_total=controller.limits.max_worker_instances,
+        )
         registry.transition_worker(worker_id, WorkerStatus.APPROVED)
         registry.transition_worker(worker_id, WorkerStatus.RUNNING)
-        operation_id = f"{state['attempt_id']}:{role.value}:model-call"
+        operation_id = f"{worker_id}:model-call"
         registry.begin_operation(operation_id, task.task_id, "worker-model-call")
         try:
             result = execute_worker(worker_backend, worker_id=worker_id, role=role, task=task, skill=skill,
@@ -171,24 +249,101 @@ def create_graph(
         return {"finding": {"summary": result.summary, "evidence": list(result.evidence), "unresolved": list(result.unresolved)},
                 "events": [{"event_id": f"{worker_id}:retired", "kind": "worker_retired", "role": role.value}]}
 
+    def test_author(state: MissionState) -> dict[str, Any]:
+        task = task_from_state(state)
+        if task.test_first_exception_reason:
+            raise GraphBuildError("test-author node cannot run for an excepted task")
+        active, total = registry.worker_counts()
+        worker_id, role, skill = workers.create(WorkerRole.TEST_AUTHOR, active=active, total_allocated=total,
+                                                depth=task.depth, worker_id=f"{state['attempt_id']}:test-author")
+        worker_id = registry.create_worker(
+            worker_id, state["attempt_id"], role.value,
+            max_concurrent=controller.limits.max_concurrent_workers,
+            max_total=controller.limits.max_worker_instances,
+        )
+        registry.transition_worker(worker_id, WorkerStatus.APPROVED)
+        registry.transition_worker(worker_id, WorkerStatus.RUNNING)
+        operation_id = f"{worker_id}:model-call"
+        registry.begin_operation(operation_id, task.task_id, "worker-model-call")
+        try:
+            result = execute_worker(worker_backend, worker_id=worker_id, role=role, task=task, skill=skill,
+                                    context={"bug_report": task.bug_report, "finding": state.get("finding", {}),
+                                             "repository_context": state.get("repository_context", {}),
+                                             "test_paths": list(task.test_paths),
+                                             "test_first_command": list(task.test_first_command),
+                                             "expected_red_marker": task.expected_red_marker,
+                                             "base_revision": state.get("base_revision")},
+                                    attempt_id=state["attempt_id"])
+        except Exception as exc:
+            registry.finish_operation(operation_id, "Unknown", {"exception_type": type(exc).__name__})
+            registry.transition_worker(worker_id, WorkerStatus.FAILED, type(exc).__name__)
+            raise
+        registry.finish_operation(operation_id, "Succeeded", {"outcome": result.outcome, "usage": result.usage})
+        try:
+            if not result.patch:
+                raise GraphBuildError("test author returned no patch")
+            test_paths = validate_patch_paths(result.patch, task.test_paths)
+            workspace = workspace_manager.resolve(state["workspace_id"], task.repository_path, state["base_revision"], task.task_id)
+            applied_paths = workspace_manager.apply_patch(workspace, result.patch, task.test_paths)
+            if not set(applied_paths).issubset(set(test_paths)):
+                raise GraphBuildError("test author modified a path outside test_paths")
+            check = sandbox.run(task.test_first_command, worktree=workspace.path)
+            log = artifacts.put_bytes(("STDOUT\n" + check.stdout + "\nSTDERR\n" + check.stderr).encode("utf-8"))
+            red_classification = classify_expected_red(check, task.expected_red_marker)
+            if not red_classification["expected_red_verified"]:
+                raise GraphBuildError(
+                    "test-first evidence rejected: " + red_classification["reason"]
+                )
+            registry.transition_worker(worker_id, WorkerStatus.STOPPING)
+            registry.transition_worker(worker_id, WorkerStatus.RETIRED, "expected red test recorded")
+            evidence = {
+                **red_classification,
+                "command": list(task.test_first_command),
+                "exit_code": check.exit_code,
+                "timed_out": check.timed_out,
+                "output_truncated": check.output_truncated,
+                "expected_red_marker": task.expected_red_marker,
+                "source_identity": task.source_identity,
+                "scope_digest": task_scope_digest(task),
+                "base_revision": state["base_revision"],
+                "stdout_digest": artifacts.put_bytes(check.stdout.encode("utf-8")),
+                "stderr_digest": artifacts.put_bytes(check.stderr.encode("utf-8")),
+                "log_digest": log,
+            }
+            return {"red_test": evidence,
+                    "events": [{"event_id": f"{worker_id}:red-test", "kind": "expected_red_test_recorded",
+                                "paths": list(applied_paths), "log_digest": log}]}
+        except Exception as exc:
+            registry.transition_worker(worker_id, WorkerStatus.FAILED, type(exc).__name__)
+            raise
+
+    def route_after_investigator(state: MissionState) -> str:
+        task = task_from_state(state)
+        return "builder" if task.test_first_exception_reason or state.get("red_test") else "test_author"
+
     def builder(state: MissionState) -> dict[str, Any]:
         task = task_from_state(state)
         active, total = registry.worker_counts()
         worker_id, role, skill = workers.create(WorkerRole.BUILDER, active=active, total_allocated=total,
                                                 depth=task.depth, worker_id=f"{state['attempt_id']}:builder")
-        registry.create_worker(worker_id, state["attempt_id"], role.value,
-                               max_concurrent=controller.limits.max_concurrent_workers,
-                               max_total=controller.limits.max_worker_instances)
+        worker_id = registry.create_worker(
+            worker_id, state["attempt_id"], role.value,
+            max_concurrent=controller.limits.max_concurrent_workers,
+            max_total=controller.limits.max_worker_instances,
+        )
         registry.transition_worker(worker_id, WorkerStatus.APPROVED)
         registry.transition_worker(worker_id, WorkerStatus.RUNNING)
-        operation_id = f"{state['attempt_id']}:{role.value}:model-call"
+        operation_id = f"{worker_id}:model-call"
         registry.begin_operation(operation_id, task.task_id, "worker-model-call")
         try:
             result = execute_worker(worker_backend, worker_id=worker_id, role=role, task=task, skill=skill,
                                     context={"finding": state.get("finding", {}), "previous_review": state.get("review"),
                                              "previous_checks": state.get("checks", []),
+                                             "red_test_evidence": state.get("red_test"),
                                              "repository_context": state.get("repository_context", {}),
                                              "base_revision": state.get("base_revision"),
+                                             "source_identity": task.source_identity,
+                                             "scope_digest": task_scope_digest(task),
                                              "acceptance_criteria": list(task.acceptance_criteria)},
                                     attempt_id=state["attempt_id"])
         except Exception as exc:
@@ -199,15 +354,26 @@ def create_graph(
         try:
             if result.patch is None:
                 raise GraphBuildError("builder returned no patch")
-            validate_patch_paths(result.patch, task.allowed_paths)
+            builder_patch_paths = validate_patch_paths(result.patch, task.allowed_paths)
+            if not task.test_first_exception_reason:
+                if not state.get("red_test"):
+                    raise GraphBuildError("builder cannot run without expected red-test evidence")
+                for path in builder_patch_paths:
+                    candidate = Path(path)
+                    if any(candidate == Path(test_path) or Path(test_path) in candidate.parents for test_path in task.test_paths):
+                        raise GraphBuildError(f"builder patch overlaps test-author scope: {path}")
             workspace = workspace_manager.resolve(state["workspace_id"], task.repository_path, state["base_revision"], task.task_id)
             applied_paths = workspace_manager.apply_patch(workspace, result.patch, task.allowed_paths)
             checks: list[dict[str, Any]] = []
-            for command in task.validation_commands:
+            commands = ((task.test_first_command,) if not task.test_first_exception_reason else ()) + task.validation_commands
+            for command in commands:
                 result_check = sandbox.run(command, worktree=workspace.path)
                 log = artifacts.put_bytes(("STDOUT\n" + result_check.stdout + "\nSTDERR\n" + result_check.stderr).encode("utf-8"))
                 checks.append({"command": list(command), "exit_code": result_check.exit_code,
                                "timed_out": result_check.timed_out, "output_truncated": result_check.output_truncated,
+                               "source_identity": task.source_identity,
+                               "scope_digest": task_scope_digest(task),
+                               "base_revision": state["base_revision"],
                                "log_digest": log, "passed": result_check.exit_code == 0 and not result_check.timed_out and not result_check.output_truncated})
                 if not checks[-1]["passed"]:
                     break
@@ -234,21 +400,36 @@ def create_graph(
             "task_id": task_from_state(state).task_id,
             "attempt_id": state["attempt_id"],
             "patch_digest": state["patch_digest"],
+            "source_identity": task_from_state(state).source_identity,
+            "scope_digest": task_scope_digest(task_from_state(state)),
+            "base_revision": state["base_revision"],
             "patch_paths": state["patch_paths"],
             "patch_summary": state["patch_summary"],
             "patch_artifact_ref": f"artifact://sha256/{state['patch_digest']}",
             "acceptance_criteria": list(task_from_state(state).acceptance_criteria),
             "deterministic_checks": state.get("checks", []),
+            "test_first_red_evidence": state.get("red_test"),
         }
         response = interrupt(packet)
         review = ExternalReview(**response)
-        review.validate(expected_task=packet["task_id"], expected_attempt=packet["attempt_id"], expected_digest=packet["patch_digest"])
+        review.validate(
+            expected_task=packet["task_id"],
+            expected_attempt=packet["attempt_id"],
+            expected_digest=packet["patch_digest"],
+            expected_source_identity=packet["source_identity"],
+            expected_scope_digest=packet["scope_digest"],
+        )
         status = {"accepted": AcceptanceStatus.ACCEPTED,
                   "repair_required": AcceptanceStatus.REPAIR_REQUIRED,
                   "rejected": AcceptanceStatus.REJECTED}[review.decision]
         acceptance_id = f"{review.task_id}:{review.attempt_id}:{review.patch_digest}:{review.decision}"
         registry.record_acceptance(acceptance_id, review.task_id, review.attempt_id, review.patch_digest,
-                                   status, review.reviewer, list(review.evidence))
+                                   status, review.reviewer, [
+                                       *review.evidence,
+                                       {"source_identity": packet["source_identity"],
+                                        "scope_digest": packet["scope_digest"],
+                                        "base_revision": packet["base_revision"]},
+                                   ])
         return {"review": response, "outcome": review.decision,
                 "events": [{"event_id": f"{acceptance_id}:review", "kind": "external_review_recorded", "reviewer": "BumbleB", "decision": review.decision}]}
 
@@ -297,6 +478,7 @@ def create_graph(
     builder_graph.add_node("preflight", preflight)
     builder_graph.add_node("plan", plan)
     builder_graph.add_node("investigator", investigator)
+    builder_graph.add_node("test_author", test_author)
     builder_graph.add_node("builder", builder)
     builder_graph.add_node("bumbleb_review", request_external_review)
     builder_graph.add_node("new_repair_attempt", new_repair_attempt)
@@ -305,7 +487,9 @@ def create_graph(
     builder_graph.add_edge(START, "preflight")
     builder_graph.add_edge("preflight", "plan")
     builder_graph.add_edge("plan", "investigator")
-    builder_graph.add_edge("investigator", "builder")
+    builder_graph.add_conditional_edges("investigator", route_after_investigator,
+                                        {"test_author": "test_author", "builder": "builder"})
+    builder_graph.add_edge("test_author", "builder")
     builder_graph.add_conditional_edges("builder", route_after_builder,
                                         {"review": "bumbleb_review", "repair": "new_repair_attempt", "blocked": "block"})
     builder_graph.add_conditional_edges("bumbleb_review", route_after_review,
