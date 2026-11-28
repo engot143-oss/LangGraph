@@ -41,6 +41,17 @@ PATCH_TWO = """diff --git a/src/sample.py b/src/sample.py
 -    return 2
 +    return 3
 """
+TEST_PATCH = """diff --git a/tests/test_sample.py b/tests/test_sample.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_sample.py
+@@ -0,0 +1,5 @@
++import unittest
++from sample import value
++
++class TestValue(unittest.TestCase):
++    def test_value_is_corrected(self): self.assertEqual(value(), 2)  # RED_EXPECTED
+"""
 
 
 class _AllowExactScope:
@@ -55,14 +66,17 @@ class _AllowExactScope:
 
 
 class _FakeBackend:
-    def __init__(self, patches: tuple[str, ...]) -> None:
+    def __init__(self, patches: tuple[str, ...], test_patch: str = TEST_PATCH) -> None:
         self.patches = list(patches)
+        self.test_patch = test_patch
         self.calls: list[WorkerRole] = []
 
     def invoke(self, *, role, task, skill, context):
         self.calls.append(role)
         if role == WorkerRole.INVESTIGATOR:
             return {"summary": "Synthetic inspection", "evidence": [{"path": "src/sample.py"}]}
+        if role == WorkerRole.TEST_AUTHOR:
+            return {"summary": "Synthetic expected-failing test", "patch": self.test_patch}
         if not self.patches:
             raise AssertionError("test backend ran out of deterministic builder patches")
         return {"summary": "Synthetic scoped patch", "patch": self.patches.pop(0)}
@@ -81,7 +95,8 @@ class _FakeSandbox:
     def run(self, argv, *, worktree, cwd=None):
         self.calls += 1
         code = self.exit_codes.pop(0) if self.exit_codes else 0
-        return CommandResult(tuple(argv), code, "", "", False, False)
+        output = "AssertionError: RED_EXPECTED" if code else ""
+        return CommandResult(tuple(argv), code, output, "", False, False)
 
 
 class _Harness:
@@ -261,6 +276,41 @@ class LangGraphIntegrationTests(unittest.TestCase):
         self.assertEqual(len(list(harness.workspace_root.iterdir())), 1)
         self.assertEqual(len(recovered.get("__interrupt__", ())), 1)
         self.assertEqual(len(harness.backend.calls), 2)
+
+    def test_tdd_gate_runs_expected_red_before_builder_and_then_green(self):
+        harness = self.make_harness(exit_codes=(1, 0, 0))
+        tdd_task = replace(
+            harness.task,
+            allowed_paths=("src/", "tests/"),
+            test_paths=("tests/",),
+            test_first_command=("/usr/bin/python3", "-m", "unittest", "discover", "-s", "tests"),
+            expected_red_marker="RED_EXPECTED",
+            test_first_exception_reason=None,
+            approved=False,
+            approved_action_digest=None,
+        )
+        digest = task_scope_digest(tdd_task)
+        harness.task = replace(tdd_task, approved=True, approved_action_digest=digest)
+        harness.task_state["task"].update({
+            "allowed_paths": list(harness.task.allowed_paths),
+            "test_paths": list(harness.task.test_paths),
+            "test_first_command": list(harness.task.test_first_command),
+            "expected_red_marker": harness.task.expected_red_marker,
+            "test_first_exception_reason": None,
+            "approved_action_digest": digest,
+        })
+
+        pending = harness.graph.invoke(harness.task_state, harness.config)
+
+        self.assertEqual(
+            harness.backend.calls,
+            [WorkerRole.INVESTIGATOR, WorkerRole.TEST_AUTHOR, WorkerRole.BUILDER],
+        )
+        self.assertEqual(harness.sandbox.calls, 3)
+        self.assertEqual(pending["red_test"]["expected_red_marker"], "RED_EXPECTED")
+        self.assertEqual(pending["checks"][0]["command"], list(harness.task.test_first_command))
+        packet = pending["__interrupt__"][0].value
+        self.assertEqual(packet["test_first_red_evidence"], pending["red_test"])
 
     def test_checkpoint_survives_reopen_and_matching_review_completes_once(self):
         harness = self.make_harness()
