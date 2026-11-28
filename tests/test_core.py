@@ -321,8 +321,8 @@ class CoreTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
             subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
             (source / "src").mkdir()
-            (source / "src" / "one.py").write_text("value = 1\\n", encoding="utf-8")
-            (source / "src" / "two.py").write_text("value = 10\\n", encoding="utf-8")
+            (source / "src" / "one.py").write_text("value = 1\n", encoding="utf-8")
+            (source / "src" / "two.py").write_text("value = 10\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(source), "add", "src"], check=True)
             subprocess.run(["git", "-C", str(source), "commit", "-m", "base"], check=True, capture_output=True)
             manager = WorkspaceManager(root / "workspaces")
@@ -387,17 +387,22 @@ manager.apply_patch(workspace, patch_path.read_text(encoding="utf-8"), ("src/",)
                 ],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
-            deadline = time.monotonic() + 10
-            while not ready_file.exists() and process.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.02)
-            if not ready_file.exists():
-                stdout, stderr = process.communicate(timeout=5)
-                self.fail(f"child did not reach partial apply state: {stdout} {stderr}")
-            self.assertEqual((workspace.path / "src" / "one.py").read_text(encoding="utf-8"), "value = 2\\n")
-            self.assertEqual((workspace.path / "src" / "two.py").read_bytes(), before["src/two.py"])
-            self.assertTrue(manager._transaction_path(workspace.workspace_id).exists())
-            process.kill()
-            process.wait(timeout=5)
+            try:
+                deadline = time.monotonic() + 10
+                while not ready_file.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                if not ready_file.exists():
+                    if process.poll() is None:
+                        process.kill()
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.fail(f"child did not reach partial apply state: {stdout} {stderr}")
+                self.assertEqual((workspace.path / "src" / "one.py").read_text(encoding="utf-8"), "value = 2\n")
+                self.assertEqual((workspace.path / "src" / "two.py").read_bytes(), before["src/two.py"])
+                self.assertTrue(manager._transaction_path(workspace.workspace_id).exists())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
             self.assertNotEqual(process.returncode, 0)
 
             recovered = manager.resolve(workspace.workspace_id, source, workspace.base_revision, workspace.task_id)
@@ -432,6 +437,7 @@ manager.apply_patch(workspace, patch_path.read_text(encoding="utf-8"), ("src/",)
             protected = outside / "protected.py"
             protected.write_text("secret = 1\n", encoding="utf-8")
             (workspace.path / "src" / "escape").symlink_to(outside, target_is_directory=True)
+            before_paths = manager.changed_paths(workspace)
             patch_text = """diff --git a/src/escape/protected.py b/src/escape/protected.py
 --- a/src/escape/protected.py
 +++ b/src/escape/protected.py
@@ -442,7 +448,7 @@ manager.apply_patch(workspace, patch_path.read_text(encoding="utf-8"), ("src/",)
             with self.assertRaisesRegex(WorkspaceError, "existing symlink"):
                 manager.apply_patch(workspace, patch_text, ("src/",))
             self.assertEqual(protected.read_text(encoding="utf-8"), "secret = 1\n")
-            self.assertEqual(manager.changed_paths(workspace), ())
+            self.assertEqual(manager.changed_paths(workspace), before_paths)
 
     def test_workspace_patch_failure_rolls_back_every_changed_file(self):
         import subprocess
