@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, TypedDict
 from pathlib import Path
+import re
 from uuid import uuid4
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -16,6 +17,58 @@ from .registry import RegistryError, TaskRegistry
 from .sandbox import BubblewrapSandbox
 from .workspace import WorkspaceManager
 from .workers import NoModelBackend, WorkerBackend, WorkerFactory, execute_worker
+
+
+def classify_expected_red(result: Any, expected_marker: str) -> dict[str, Any]:
+    """Classify a completed unittest run; a marker alone is never red evidence."""
+    base = {
+        "test_outcome": "UNKNOWN",
+        "execution_status": "COMPLETED",
+        "expected_red_verified": False,
+        "reason": "MALFORMED_TEST_RESULTS",
+    }
+    if result.timed_out:
+        return {**base, "execution_status": "TIMED_OUT", "reason": "EXECUTION_TIMED_OUT"}
+    if result.output_truncated:
+        return {**base, "execution_status": "TRUNCATED", "reason": "OUTPUT_TRUNCATED"}
+
+    output = result.stdout + "\n" + result.stderr
+    ran = re.search(r"(?m)^Ran (\d+) tests? in [0-9.]+s\s*$", output)
+    if ran is None:
+        return base
+    test_count = int(ran.group(1))
+    summary = re.search(r"(?m)^(OK(?: \([^\n]+\))?|FAILED \([^\n]+\))\s*$", output)
+    if test_count < 1 or summary is None:
+        return base
+
+    summary_text = summary.group(1)
+    if result.exit_code == 0:
+        if summary_text.startswith("OK"):
+            return {**base, "test_outcome": "PASSED", "reason": "TESTS_PASSED"}
+        return base
+    if not summary_text.startswith("FAILED "):
+        return base
+
+    failures = re.search(r"failures=(\d+)", summary_text)
+    errors = re.search(r"errors=(\d+)", summary_text)
+    fail_sections = list(re.finditer(r"(?m)^FAIL: [^\n]+\n", output))
+    error_sections = re.search(r"(?m)^ERROR: ", output)
+    if (failures is None or int(failures.group(1)) != 1
+            or (errors is not None and int(errors.group(1)) != 0)
+            or len(fail_sections) != 1 or error_sections is not None):
+        return {**base, "test_outcome": "FAILED", "reason": "UNRELATED_OR_INFRASTRUCTURE_FAILURE"}
+
+    section_start = fail_sections[0].end()
+    section_end = ran.start()
+    failure_body = output[section_start:section_end]
+    if expected_marker not in failure_body:
+        return {**base, "test_outcome": "FAILED", "reason": "EXPECTED_MARKER_NOT_IN_ASSERTION"}
+    return {
+        "test_outcome": "FAILED",
+        "execution_status": "COMPLETED",
+        "expected_red_verified": True,
+        "reason": "EXPECTED_ASSERTION_FAILURE",
+    }
 
 
 def _append_unique(left: list[dict[str, Any]] | None, right: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -220,19 +273,25 @@ def create_graph(
             if not set(applied_paths).issubset(set(test_paths)):
                 raise GraphBuildError("test author modified a path outside test_paths")
             check = sandbox.run(task.test_first_command, worktree=workspace.path)
-            output = check.stdout + "\n" + check.stderr
             log = artifacts.put_bytes(("STDOUT\n" + check.stdout + "\nSTDERR\n" + check.stderr).encode("utf-8"))
-            if check.exit_code == 0:
-                raise GraphBuildError("test-first command passed; expected a red failure before implementation")
-            if check.timed_out or check.output_truncated:
-                raise GraphBuildError("test-first result is ambiguous due to timeout or truncated output")
-            if task.expected_red_marker not in output:
-                raise GraphBuildError("test-first failed without the approved expected-red marker")
+            red_classification = classify_expected_red(check, task.expected_red_marker)
+            if not red_classification["expected_red_verified"]:
+                raise GraphBuildError(
+                    "test-first evidence rejected: " + red_classification["reason"]
+                )
             registry.transition_worker(worker_id, WorkerStatus.STOPPING)
             registry.transition_worker(worker_id, WorkerStatus.RETIRED, "expected red test recorded")
-            evidence = {"command": list(task.test_first_command), "exit_code": check.exit_code,
-                        "expected_red_marker": task.expected_red_marker, "log_digest": log,
-                        "passed": True}
+            evidence = {
+                **red_classification,
+                "command": list(task.test_first_command),
+                "exit_code": check.exit_code,
+                "timed_out": check.timed_out,
+                "output_truncated": check.output_truncated,
+                "expected_red_marker": task.expected_red_marker,
+                "stdout_digest": artifacts.put_bytes(check.stdout.encode("utf-8")),
+                "stderr_digest": artifacts.put_bytes(check.stderr.encode("utf-8")),
+                "log_digest": log,
+            }
             return {"red_test": evidence,
                     "events": [{"event_id": f"{worker_id}:red-test", "kind": "expected_red_test_recorded",
                                 "paths": list(applied_paths), "log_digest": log}]}
