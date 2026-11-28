@@ -298,6 +298,8 @@ class LangGraphIntegrationTests(unittest.TestCase):
             "task_id": packet["task_id"],
             "attempt_id": packet["attempt_id"],
             "patch_digest": digest or packet["patch_digest"],
+            "source_identity": packet["source_identity"],
+            "scope_digest": packet["scope_digest"],
             "evidence": [{"check": "synthetic independent review"}],
             "summary": "Synthetic reviewer accepted the scoped artifact",
         }
@@ -645,6 +647,8 @@ class LangGraphIntegrationTests(unittest.TestCase):
             {"task_id": "different-task"},
             {"attempt_id": "different-attempt"},
             {"patch_digest": "0" * 64},
+            {"source_identity": "0" * 64},
+            {"scope_digest": "0" * 64},
             {"decision": "unknown"},
             {"evidence": []},
         )
