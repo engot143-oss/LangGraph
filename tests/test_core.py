@@ -23,7 +23,6 @@ from glow_independence.registry import RegistryError, StaleUpdate, TaskRegistry
 from glow_independence.sandbox import BubblewrapSandbox, CommandResult, SandboxUnavailable
 from glow_independence.workers import SkillCatalog, WorkerFactory
 from glow_independence.workspace import WorkspaceError, WorkspaceManager
-from glow_independence.workflow import classify_expected_red
 
 
 def make_task(**overrides):
@@ -81,6 +80,13 @@ class CoreTests(unittest.TestCase):
                 expected_red_marker="expected failure",
             ).validate()
 
+    def classify_red(self, result, marker):
+        from glow_independence import workflow
+
+        classifier = getattr(workflow, "classify_expected_red", None)
+        self.assertTrue(callable(classifier), "workflow must expose expected-red classifier")
+        return classifier(result, marker)
+
     def test_expected_red_requires_one_assertion_failure_with_marker(self):
         valid = CommandResult(
             ("python", "-m", "unittest"), 1,
@@ -89,7 +95,7 @@ class CoreTests(unittest.TestCase):
             "Ran 1 test in 0.001s\\nFAILED (failures=1)\\n",
             "", False, False,
         )
-        evidence = classify_expected_red(valid, "expected 2, got 1")
+        evidence = self.classify_red(valid, "expected 2, got 1")
         self.assertEqual(evidence["test_outcome"], "FAILED")
         self.assertEqual(evidence["execution_status"], "COMPLETED")
         self.assertTrue(evidence["expected_red_verified"])
@@ -101,7 +107,7 @@ class CoreTests(unittest.TestCase):
             "expected failure marker\\nRan 1 test in 0.001s\\nOK\\n",
             "", False, False,
         )
-        evidence = classify_expected_red(result, "expected failure marker")
+        evidence = self.classify_red(result, "expected failure marker")
         self.assertFalse(evidence["expected_red_verified"])
         self.assertEqual(evidence["test_outcome"], "PASSED")
 
@@ -134,8 +140,8 @@ class CoreTests(unittest.TestCase):
         for result in (truncated, malformed):
             evidence = classify_expected_red(result, "expected")
             self.assertFalse(evidence["expected_red_verified"])
-        self.assertEqual(classify_expected_red(truncated, "expected")["execution_status"], "TRUNCATED")
-        self.assertEqual(classify_expected_red(malformed, "expected")["reason"], "MALFORMED_TEST_RESULTS")
+        self.assertEqual(self.classify_red(truncated, "expected")["execution_status"], "TRUNCATED")
+        self.assertEqual(self.classify_red(malformed, "expected")["reason"], "MALFORMED_TEST_RESULTS")
 
     def test_scope_digest_changes_when_scope_changes(self):
         original = make_task()
