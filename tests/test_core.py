@@ -132,10 +132,10 @@ class CoreTests(unittest.TestCase):
     def test_expected_red_rejects_marker_printed_inside_unrelated_failure_block(self):
         result = CommandResult(
             ("python", "-m", "unittest"), 1,
-            "FAIL: test_value (tests.test_sample.TestValue)\\n"
-            "expected marker printed by test setup\\n"
-            "AssertionError: different assertion failed\\n"
-            "Ran 1 test in 0.001s\\nFAILED (failures=1)\\n",
+            "FAIL: test_value (tests.test_sample.TestValue)\n"
+            "expected marker printed by test setup\n"
+            "AssertionError: different assertion failed\n"
+            "Ran 1 test in 0.001s\nFAILED (failures=1)\n",
             "", False, False,
         )
         evidence = self.classify_red(result, "expected marker")
