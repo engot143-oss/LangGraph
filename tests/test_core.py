@@ -281,7 +281,7 @@ class CoreTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
             (source / "src").mkdir()
             source_file = source / "src" / "hello.py"
-            source_file.write_text("def value():\\n    return 1\\n", encoding="utf-8")
+            source_file.write_text("def value():\n    return 1\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(source), "add", "src/hello.py"], check=True)
             subprocess.run(["git", "-C", str(source), "commit", "-m", "base"], check=True, capture_output=True)
             manager = WorkspaceManager(root / "workspaces")
