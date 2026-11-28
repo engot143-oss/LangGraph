@@ -16,7 +16,7 @@ from glow_independence.controller import (
     validate_patch_paths,
 )
 from glow_independence.memory import OneWayMemoryAgent
-from glow_independence.models import AcceptanceStatus, TaskSpec, TaskStatus, WorkerRole
+from glow_independence.models import AcceptanceStatus, AttemptStatus, TaskSpec, TaskStatus, WorkerRole
 from glow_independence.policy import VerifiedAuthorization
 from glow_independence.registry import RegistryError, StaleUpdate, TaskRegistry
 from glow_independence.sandbox import BubblewrapSandbox, SandboxUnavailable
@@ -92,6 +92,12 @@ class CoreTests(unittest.TestCase):
                 registry.transition_task("t1", TaskStatus.IN_PROGRESS, 0)
             registry.create_attempt("a1", "t1", 1)
             registry.create_attempt("a1", "t1", 1)  # same operation is an idempotent no-op
+            registry.transition_attempt("a1", AttemptStatus.RUNNING)
+            registry.transition_attempt("a1", AttemptStatus.RUNNING)  # checkpoint replay is idempotent
+            self.assertEqual(
+                registry.conn.execute("SELECT state FROM attempts WHERE attempt_id='a1'").fetchone()[0],
+                AttemptStatus.RUNNING.value,
+            )
             registry.begin_operation("op1", "t1", "model-call")
             with self.assertRaises(RegistryError):
                 registry.begin_operation("op1", "t1", "model-call")
