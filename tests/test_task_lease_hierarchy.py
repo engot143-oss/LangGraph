@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier, Thread
 from types import SimpleNamespace
+import sqlite3
 import tempfile
 import unittest
 
@@ -163,6 +164,88 @@ class TaskLeaseHierarchyTests(unittest.TestCase):
         }
         self.assertEqual(operation_states, {"r": "CANCELLED", "d": "UNKNOWN"})
         self.assertFalse(self.authority.claim_dispatch(grandchild.lease_id, "d"))
+
+    def test_schema_upgrade_preserves_existing_v01_lease_and_operation_rows(self) -> None:
+        legacy_path = Path(self.tmp.name) / "legacy.sqlite"
+        legacy = TaskRegistry(legacy_path)
+        legacy.create_task(
+            "legacy-task",
+            "Legacy migration fixture",
+            {
+                "scope_digest": self.digest,
+                "source_identity": "synthetic-repo@revision-1",
+                "allowed_paths": ["src"],
+            },
+        )
+        legacy.transition_task("legacy-task", TaskStatus.APPROVED, expected_version=0)
+        legacy.conn.executescript("""
+        CREATE TABLE task_leases(
+            lease_id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES tasks(task_id),
+            scope_digest TEXT NOT NULL,
+            policy_version TEXT NOT NULL,
+            capabilities_json TEXT NOT NULL,
+            issued_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('ACTIVE','REVOKED','EXPIRED'))
+        );
+        CREATE TABLE lease_operations(
+            operation_id TEXT PRIMARY KEY,
+            lease_id TEXT NOT NULL REFERENCES task_leases(lease_id),
+            task_id TEXT NOT NULL REFERENCES tasks(task_id),
+            capability TEXT NOT NULL,
+            target TEXT NOT NULL,
+            arguments_digest TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('RESERVED','DISPATCHING','CANCELLED')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX lease_operations_by_lease ON lease_operations(lease_id,state);
+        """)
+        lease_expiry = (self.now + timedelta(minutes=30)).isoformat()
+        with legacy.conn:
+            legacy.conn.execute(
+                "INSERT INTO task_leases VALUES(?,?,?,?,?,?,?,'ACTIVE')",
+                (
+                    "legacy-lease", "legacy-task", self.digest, "synthetic-budget-policy-1",
+                    '["read_repo"]', self.now.isoformat(), lease_expiry,
+                ),
+            )
+            legacy.conn.execute(
+                "INSERT INTO lease_operations VALUES(?,?,?,?,?,?, 'RESERVED',?,?)",
+                (
+                    "legacy-op", "legacy-lease", "legacy-task", "read_repo",
+                    "src/legacy.py", "f" * 64, self.now.isoformat(), self.now.isoformat(),
+                ),
+            )
+        legacy.close()
+
+        upgraded = TaskRegistry(legacy_path)
+        self.addCleanup(upgraded.close)
+        LeaseAuthority(upgraded, self.provider, clock=lambda: self.now)
+        lease_row = upgraded.conn.execute(
+            "SELECT parent_lease_id,max_tool_calls,used_tool_calls,child_allocated_tool_calls "
+            "FROM task_leases WHERE lease_id='legacy-lease'"
+        ).fetchone()
+        operation_row = upgraded.conn.execute(
+            "SELECT state,arguments_digest FROM lease_operations WHERE operation_id='legacy-op'"
+        ).fetchone()
+        self.assertEqual(tuple(lease_row), (None, 0, 0, 0))
+        self.assertEqual(tuple(operation_row), ("RESERVED", "f" * 64))
+        self.assertEqual(upgraded.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertIsNotNone(upgraded.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='lease_operations_by_lease'"
+        ).fetchone())
+        with upgraded.conn:
+            upgraded.conn.execute(
+                "UPDATE lease_operations SET state='UNKNOWN' WHERE operation_id='legacy-op'"
+            )
+        self.assertEqual(
+            upgraded.conn.execute(
+                "SELECT state FROM lease_operations WHERE operation_id='legacy-op'"
+            ).fetchone()["state"],
+            "UNKNOWN",
+        )
 
     def test_interruption_unknown_cannot_be_replayed_or_overwritten_by_late_result(self) -> None:
         root = self.root_lease()
