@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "glow-independence-langgraph"
+version = "0.1.0"
+description = "Bounded LangGraph orchestration core for Glow Independence"
+requires-python = ">=3.12,<3.14"
+license = { text = "Proprietary project code; dependency licenses remain separate" }
+dependencies = [
+  "langgraph==1.2.24",
+  "langgraph-checkpoint-sqlite==3.1.3",
+]
+
+[project.optional-dependencies]
+azure = [] # Azure Foundry integration is intentionally not wired until its toolbox contract is inspected.
+test = [] # Tests use Python's standard unittest runner.
+
+[project.scripts]
+glow-independence = "glow_independence.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/glow_independence"]
+
+[tool.unittest]
+test-suite = "tests"
