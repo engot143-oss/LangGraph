@@ -1,0 +1,164 @@
+from __future__ import annotations
+
+import hashlib
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from glow_independence.artifacts import ArtifactStore
+from glow_independence.controller import (
+    AuthorizationError,
+    CapabilityError,
+    Controller,
+    Limits,
+    task_scope_digest,
+    validate_patch_paths,
+)
+from glow_independence.memory import OneWayMemoryAgent
+from glow_independence.models import AcceptanceStatus, TaskSpec, TaskStatus, WorkerRole
+from glow_independence.policy import VerifiedAuthorization
+from glow_independence.registry import RegistryError, StaleUpdate, TaskRegistry
+from glow_independence.sandbox import BubblewrapSandbox, SandboxUnavailable
+from glow_independence.workers import SkillCatalog, WorkerFactory
+from glow_independence.workspace import WorkspaceError, WorkspaceManager
+
+
+def make_task(**overrides):
+    values = dict(
+        task_id="test-001",
+        objective="Fix a known bug",
+        bug_report="The sample function returns the wrong value",
+        repository_path=Path("/tmp/sample-repo"),
+        acceptance_criteria=("Known failing check passes",),
+        allowed_paths=("src/",),
+        validation_commands=(("/usr/bin/python3", "-m", "unittest"),),
+    )
+    values.update(overrides)
+    task = TaskSpec(**values)
+    digest = task_scope_digest(task)
+    if values.get("approved"):
+        values["approved_action_digest"] = digest
+        task = TaskSpec(**values)
+    return task
+
+
+class CoreTests(unittest.TestCase):
+    def test_scope_digest_changes_when_scope_changes(self):
+        original = make_task()
+        changed = make_task(objective="Different goal")
+        self.assertNotEqual(task_scope_digest(original), task_scope_digest(changed))
+
+    def test_controller_rejects_unverified_or_mismatched_approval(self):
+        task = make_task(approved=True)
+        controller = Controller()
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        decision = VerifiedAuthorization("AUTHORIZED", "test", "evidence-1", "wrong", expired)
+        with self.assertRaises(AuthorizationError):
+            controller.preflight(task, authorization=decision)
+
+    def test_external_roles_cannot_be_spawned(self):
+        factory = WorkerFactory(Controller())
+        for role in ("bumbleb", "agent7", "glow", "memory-agent"):
+            with self.subTest(role=role), self.assertRaises(CapabilityError):
+                factory.create(role, active=0, total_allocated=0)
+        _, role, skill = factory.create(WorkerRole.INVESTIGATOR, active=0, total_allocated=0)
+        self.assertEqual(role, WorkerRole.INVESTIGATOR)
+        self.assertTrue(skill.digest)
+
+    def test_patch_paths_reject_traversal_and_scope_escape(self):
+        with self.assertRaises(CapabilityError):
+            validate_patch_paths("--- a/../secrets.txt\n+++ b/../secrets.txt\n", ("src/",))
+        with self.assertRaises(CapabilityError):
+            validate_patch_paths("--- a/tests/test_x.py\n+++ b/tests/test_x.py\n", ("src/",))
+        self.assertEqual(validate_patch_paths("--- a/src/a.py\n+++ b/src/a.py\n", ("src/",)), ("src/a.py",))
+
+    def test_artifact_is_content_addressed_and_verified(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = ArtifactStore(Path(temp) / "artifacts")
+            data = b"patch bytes"
+            digest = store.put_bytes(data)
+            self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+            self.assertEqual(store.get_bytes(digest), data)
+            with self.assertRaises(ValueError):
+                store.get_bytes("../bad")
+
+    def test_registry_transitions_are_versioned_and_idempotency_is_enforced(self):
+        with tempfile.TemporaryDirectory() as temp:
+            registry = TaskRegistry(Path(temp) / "state.sqlite")
+            registry.create_task("t1", "objective", {"scope": "x"})
+            self.assertEqual(registry.transition_task("t1", TaskStatus.APPROVED, 0), 1)
+            with self.assertRaises(StaleUpdate):
+                registry.transition_task("t1", TaskStatus.IN_PROGRESS, 0)
+            registry.create_attempt("a1", "t1", 1)
+            registry.create_attempt("a1", "t1", 1)  # same operation is an idempotent no-op
+            registry.begin_operation("op1", "t1", "model-call")
+            with self.assertRaises(RegistryError):
+                registry.begin_operation("op1", "t1", "model-call")
+            registry.finish_operation("op1", "Unknown", {"reason": "simulated ambiguity"})
+            registry.close()
+
+    def test_acceptance_requires_external_bumbleb_evidence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            registry = TaskRegistry(Path(temp) / "state.sqlite")
+            registry.create_task("t1", "objective", {})
+            registry.transition_task("t1", TaskStatus.APPROVED, 0)
+            registry.create_attempt("a1", "t1", 1)
+            with self.assertRaises(RegistryError):
+                registry.record_acceptance("acc1", "t1", "a1", "d" * 64, AcceptanceStatus.ACCEPTED,
+                                           "internal-verifier", [{"check": "unit"}])
+            registry.close()
+
+    def test_memory_agent_allows_only_glowindex_to_rag_direction(self):
+        class Reader:
+            def read_snapshot(self, cursor=None):
+                return ([{"id": "r1", "text": "fixture"}], None)
+        class Writer:
+            def __init__(self): self.calls = []
+            def upsert_copy(self, records, source_revision): self.calls.append((records, source_revision))
+        writer = Writer()
+        report = OneWayMemoryAgent(Reader(), writer).sync_page("rev-1")
+        self.assertEqual((report.source, report.destination, report.copied_records), ("GlowIndex", "RAG", 1))
+        self.assertEqual(len(writer.calls), 1)
+        self.assertFalse(hasattr(Writer, "write_to_glowindex"))
+
+    def test_workspace_clones_clean_repo_and_applies_scoped_patch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            source.mkdir()
+            import subprocess
+            subprocess.run(["git", "init", str(source)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
+            (source / "src").mkdir()
+            (source / "src" / "hello.py").write_text("def value():\n    return 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(source), "add", "src/hello.py"], check=True)
+            subprocess.run(["git", "-C", str(source), "commit", "-m", "base"], check=True, capture_output=True)
+            manager = WorkspaceManager(root / "workspaces")
+            workspace = manager.create(source, "task1")
+            patch = """diff --git a/src/hello.py b/src/hello.py
+--- a/src/hello.py
++++ b/src/hello.py
+@@ -1,2 +1,2 @@
+ def value():
+-    return 1
++    return 2
+"""
+            changed = manager.apply_patch(workspace, patch, ("src/",))
+            self.assertEqual(changed, ("src/hello.py",))
+            self.assertIn("return 2", manager.cumulative_patch(workspace))
+            manager.cleanup(workspace, {workspace.workspace_id})
+            self.assertFalse(workspace.path.exists())
+
+    def test_sandbox_fails_closed_when_backend_is_absent(self):
+        sandbox = BubblewrapSandbox(executable="glow-no-such-sandbox-binary")
+        ok, _ = sandbox.probe()
+        self.assertFalse(ok)
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(SandboxUnavailable):
+                sandbox.run(("/usr/bin/true",), worktree=Path(temp))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
