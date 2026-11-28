@@ -198,7 +198,9 @@ def create_graph(
             registry.transition_task(task.task_id, TaskStatus.BLOCKED, version)
             return {"task_state": TaskStatus.BLOCKED.value, "error": f"sandbox unavailable: {reason}",
                     "events": [{"event_id": f"{task.task_id}:sandbox-blocked", "kind": "sandbox_blocked"}]}
-        workspace = workspace_manager.create(\n            task.repository_path, task.task_id, expected_source_identity=task.source_identity\n        )
+        workspace = workspace_manager.create(
+            task.repository_path, task.task_id, expected_source_identity=task.source_identity
+        )
         repo_context = workspace_manager.collect_context(workspace, task.allowed_paths)
         return {"task_state": TaskStatus.IN_PROGRESS.value, "task_version": version,
                 "workspace_id": workspace.workspace_id, "base_revision": workspace.base_revision,
