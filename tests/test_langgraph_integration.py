@@ -557,10 +557,8 @@ class LangGraphIntegrationTests(unittest.TestCase):
         self.assertEqual(len(workspace_paths), 1)
         workspace_path = workspace_paths[0]
         self.assertTrue((workspace_path / "tests" / "test_sample.py").exists())
-        self.assertEqual(
-            (workspace_path / "tests" / "test_sample.py").read_bytes(),
-            (workspace_path / "tests" / "test_sample.py").read_bytes(),
-        )
+        authored_test = (workspace_path / "tests" / "test_sample.py").read_bytes()
+        self.assertIn(b"# RED_EXPECTED", authored_test)
 
         harness.reopen_runtime()
         harness.sandbox.run = original_run
@@ -568,6 +566,7 @@ class LangGraphIntegrationTests(unittest.TestCase):
 
         self.assertTrue(resumed["red_test"]["expected_red_verified"])
         self.assertEqual(len(resumed["__interrupt__"]), 1)
+        self.assertEqual((workspace_path / "tests" / "test_sample.py").read_bytes(), authored_test)
         self.assertEqual(
             harness.workspace_manager.changed_paths(
                 harness.workspace_manager.resolve(
