@@ -123,7 +123,11 @@ class _FakeSandbox:
     def run(self, argv, *, worktree, cwd=None):
         self.calls += 1
         code = self.exit_codes.pop(0) if self.exit_codes else 0
-        output = "AssertionError: RED_EXPECTED" if code else ""
+        output = (
+            "FAIL: test_value (tests.test_sample.TestValue)\n"
+            "AssertionError: RED_EXPECTED\n"
+            "Ran 1 test in 0.001s\nFAILED (failures=1)\n"
+        ) if code else "Ran 1 test in 0.001s\nOK\n"
         return CommandResult(tuple(argv), code, output, "", False, False)
 
 
@@ -404,7 +408,7 @@ class LangGraphIntegrationTests(unittest.TestCase):
             "approved_action_digest": digest,
         })
 
-        with self.assertRaisesRegex(GraphBuildError, "expected-red marker"):
+        with self.assertRaisesRegex(GraphBuildError, "test-first evidence rejected"):
             harness.graph.invoke(harness.task_state, harness.config)
 
         self.assertEqual(harness.backend.calls, [WorkerRole.INVESTIGATOR, WorkerRole.TEST_AUTHOR])
