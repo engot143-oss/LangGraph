@@ -343,6 +343,28 @@ class LangGraphIntegrationTests(unittest.TestCase):
         self.assertEqual(harness.backend.calls, [])
         self.assertEqual(list(harness.workspace_root.iterdir()), [])
 
+    def test_source_change_between_approval_and_clone_is_rejected(self):
+        from glow_independence.workspace import WorkspaceError
+
+        harness = self.make_harness()
+
+        def commit_after_preflight_identity_check():
+            source = harness.repo / "src" / "sample.py"
+            source.write_text("def value():\\n    return 7\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(harness.repo), "add", "src/sample.py"], check=True)
+            subprocess.run(
+                ["git", "-C", str(harness.repo), "commit", "-m", "race source update"],
+                check=True, capture_output=True,
+            )
+            return True, "synthetic probe"
+
+        harness.sandbox.probe = commit_after_preflight_identity_check
+        with self.assertRaisesRegex(WorkspaceError, "source identity changed"):
+            harness.graph.invoke(harness.task_state, harness.config)
+
+        self.assertEqual(harness.backend.calls, [])
+        self.assertEqual(list(harness.workspace_root.iterdir()), [])
+
     def test_default_deny_stops_before_workspace_or_worker_side_effects(self):
         harness = self.make_harness(deny=True)
 
@@ -753,6 +775,11 @@ class LangGraphIntegrationTests(unittest.TestCase):
             harness.registry.conn.execute("SELECT state FROM tasks").fetchone()[0],
             "Blocked",
         )
+        calls_before_reopen = len(harness.backend.calls)
+        harness.reopen_runtime()
+        checkpoint = harness.graph.get_state(harness.config)
+        self.assertEqual(checkpoint.values["repair_attempts"], 1)
+        self.assertEqual(len(harness.backend.calls), calls_before_reopen)
 
 
 if __name__ == "__main__":
