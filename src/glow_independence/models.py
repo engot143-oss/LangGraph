@@ -105,6 +105,8 @@ class TaskSpec:
             candidate = Path(item)
             if candidate.is_absolute() or ".." in candidate.parts:
                 raise ValueError(f"unsafe test path: {item}")
+            if not any(candidate == Path(scope) or Path(scope) in candidate.parents for scope in self.allowed_paths):
+                raise ValueError(f"test path is outside allowed_paths: {item}")
         if self.test_first_command and not Path(self.test_first_command[0]).is_absolute():
             raise ValueError("test-first command must use a fixed absolute executable path")
         if self.expected_red_marker is not None and not self.expected_red_marker.strip():
