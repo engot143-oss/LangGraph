@@ -47,6 +47,7 @@ class AcceptanceStatus(StrEnum):
 
 class WorkerRole(StrEnum):
     INVESTIGATOR = "investigator"
+    TEST_AUTHOR = "test_author"
     BUILDER = "builder"
 
 
@@ -59,6 +60,10 @@ class TaskSpec:
     acceptance_criteria: tuple[str, ...]
     allowed_paths: tuple[str, ...] = ()
     validation_commands: tuple[tuple[str, ...], ...] = ()
+    test_paths: tuple[str, ...] = ()
+    test_first_command: tuple[str, ...] = ()
+    expected_red_marker: str | None = None
+    test_first_exception_reason: str | None = None
     approved: bool = False
     approved_action_digest: str | None = None
     paid_model_calls_allowed: bool = False
@@ -90,6 +95,20 @@ class TaskSpec:
         for command in self.validation_commands:
             if not command or not Path(command[0]).is_absolute():
                 raise ValueError("validation commands must use a fixed absolute executable path")
+        tdd_fields = (bool(self.test_paths), bool(self.test_first_command), bool(self.expected_red_marker))
+        if self.test_first_exception_reason:
+            if any(tdd_fields):
+                raise ValueError("TDD exception cannot be combined with a test-first contract")
+        elif not all(tdd_fields):
+            raise ValueError("task requires a complete test-first contract or an explicit exception reason")
+        for item in self.test_paths:
+            candidate = Path(item)
+            if candidate.is_absolute() or ".." in candidate.parts:
+                raise ValueError(f"unsafe test path: {item}")
+        if self.test_first_command and not Path(self.test_first_command[0]).is_absolute():
+            raise ValueError("test-first command must use a fixed absolute executable path")
+        if self.expected_red_marker is not None and not self.expected_red_marker.strip():
+            raise ValueError("expected_red_marker cannot be blank")
 
 
 @dataclass(frozen=True)
