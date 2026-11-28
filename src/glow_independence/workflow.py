@@ -61,7 +61,11 @@ def classify_expected_red(result: Any, expected_marker: str) -> dict[str, Any]:
     section_start = fail_sections[0].end()
     section_end = ran.start()
     failure_body = output[section_start:section_end]
-    if expected_marker not in failure_body:
+    assertion_lines = [
+        line for line in failure_body.splitlines()
+        if "AssertionError" in line
+    ]
+    if not any(expected_marker in line for line in assertion_lines):
         return {**base, "test_outcome": "FAILED", "reason": "EXPECTED_MARKER_NOT_IN_ASSERTION"}
     return {
         "test_outcome": "FAILED",
