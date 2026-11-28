@@ -529,6 +529,23 @@ class LeaseAuthority:
         )
         return active_count
 
+    def _lease_tree_root_in_transaction(self, lease_id: str) -> str:
+        current = lease_id
+        seen: set[str] = set()
+        while True:
+            if current in seen:
+                raise LeaseDenied("lease hierarchy contains a cycle")
+            seen.add(current)
+            row = self.conn.execute(
+                "SELECT parent_lease_id FROM task_leases WHERE lease_id=?", (current,)
+            ).fetchone()
+            if row is None:
+                raise LeaseDenied("lease hierarchy is incomplete")
+            parent_id = row["parent_lease_id"]
+            if parent_id is None:
+                return current
+            current = parent_id
+
     def claim_dispatch(self, lease_id: str, operation_id: str) -> bool:
         """Claim a local dispatch slot once after rechecking lease, policy, and task.
 
@@ -560,23 +577,25 @@ class LeaseAuthority:
             )
             task_valid = self._task_matches_lease(lease, dispatchable=True)
             if lease["state"] != "ACTIVE" or lease_expiry <= now or not policy_valid or not task_valid:
-                if lease["state"] == "ACTIVE":
-                    if lease_expiry <= now:
-                        reason = "lease tree expired before dispatch"
-                        root_state = "EXPIRED"
-                    elif not policy_valid:
-                        reason = "policy envelope changed before dispatch"
-                        root_state = "REVOKED"
-                    else:
-                        reason = "task left an authorized state before dispatch"
-                        root_state = "REVOKED"
-                    self._revoke_tree_in_transaction(
-                        lease_id, now, reason, root_state=root_state
-                    )
+                if lease_expiry <= now:
+                    reason = "lease tree expired before dispatch"
+                    target_lease_id = lease_id
+                    root_state = "EXPIRED"
+                elif not policy_valid:
+                    reason = "policy version or capability changed before dispatch"
+                    target_lease_id = self._lease_tree_root_in_transaction(lease_id)
+                    root_state = "REVOKED"
+                elif not task_valid:
+                    reason = "task left an authorized state before dispatch"
+                    target_lease_id = self._lease_tree_root_in_transaction(lease_id)
+                    root_state = "REVOKED"
                 else:
-                    self._revoke_tree_in_transaction(
-                        lease_id, now, "ancestor lease already revoked"
-                    )
+                    reason = "ancestor lease already revoked"
+                    target_lease_id = self._lease_tree_root_in_transaction(lease_id)
+                    root_state = "REVOKED"
+                self._revoke_tree_in_transaction(
+                    target_lease_id, now, reason, root_state=root_state
+                )
                 self.conn.commit()
                 return False
             if operation["state"] != "RESERVED":
