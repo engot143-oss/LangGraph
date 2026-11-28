@@ -32,8 +32,8 @@ def make_task(**overrides):
         repository_path=Path("/tmp/sample-repo"),
         acceptance_criteria=("Known failing check passes",),
         allowed_paths=("src/",),
-        validation_commands=(("/usr/bin/python3", "-m", "unittest"),)
-        test_first_exception_reason="Synthetic core unit fixture; test-first execution is covered separately.",,
+        validation_commands=(("/usr/bin/python3", "-m", "unittest"),),
+        test_first_exception_reason="Synthetic core unit fixture; test-first execution is covered separately.",
     )
     values.update(overrides)
     task = TaskSpec(**values)
@@ -51,6 +51,31 @@ class CoreTests(unittest.TestCase):
         self.assertIn("test_first_command", TaskSpec.__dataclass_fields__)
         self.assertIn("expected_red_marker", TaskSpec.__dataclass_fields__)
         self.assertIn("test_first_exception_reason", TaskSpec.__dataclass_fields__)
+
+    def test_scope_digest_binds_test_first_contract(self):
+        contract = make_task(
+            test_paths=("tests/",),
+            test_first_command=("/usr/bin/python3", "-m", "unittest", "tests.test_case"),
+            expected_red_marker="AssertionError: expected corrected value",
+            test_first_exception_reason=None,
+        )
+        changed = make_task(
+            test_paths=("tests/",),
+            test_first_command=("/usr/bin/python3", "-m", "unittest", "tests.test_case"),
+            expected_red_marker="different failure",
+            test_first_exception_reason=None,
+        )
+        self.assertNotEqual(task_scope_digest(contract), task_scope_digest(changed))
+
+    def test_task_requires_complete_tdd_contract_or_explicit_exception(self):
+        with self.assertRaisesRegex(ValueError, "complete test-first contract"):
+            make_task(test_first_exception_reason=None).validate()
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            make_task(
+                test_paths=("tests/",),
+                test_first_command=("/usr/bin/python3", "-m", "unittest"),
+                expected_red_marker="expected failure",
+            ).validate()
 
     def test_scope_digest_changes_when_scope_changes(self):
         original = make_task()
