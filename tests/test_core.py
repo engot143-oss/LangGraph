@@ -44,6 +44,13 @@ def make_task(**overrides):
 
 
 class CoreTests(unittest.TestCase):
+    def test_tdd_contract_is_explicit_in_task_and_worker_models(self):
+        self.assertIn("TEST_AUTHOR", WorkerRole.__members__)
+        self.assertIn("test_paths", TaskSpec.__dataclass_fields__)
+        self.assertIn("test_first_command", TaskSpec.__dataclass_fields__)
+        self.assertIn("expected_red_marker", TaskSpec.__dataclass_fields__)
+        self.assertIn("test_first_exception_reason", TaskSpec.__dataclass_fields__)
+
     def test_scope_digest_changes_when_scope_changes(self):
         original = make_task()
         changed = make_task(objective="Different goal")
