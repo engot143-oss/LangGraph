@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+from typing import Annotated, Any, TypedDict
+from uuid import uuid4
+
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
+
+from .artifacts import ArtifactStore
+from .controller import Controller, task_scope_digest, validate_patch_paths
+from .models import AcceptanceStatus, AttemptStatus, ExternalReview, TaskSpec, TaskStatus, WorkerRole, WorkerStatus
+from .policy import DenyAllPolicyGate, PolicyGate
+from .registry import RegistryError, TaskRegistry
+from .sandbox import BubblewrapSandbox
+from .workspace import WorkspaceManager
+from .workers import NoModelBackend, WorkerBackend, WorkerFactory, execute_worker
+
+
+def _append_unique(left: list[dict[str, Any]] | None, right: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Merge graph audit events by stable event_id, preserving first-seen order."""
+    result = list(left or [])
+    seen = {event.get("event_id") for event in result}
+    for event in right or []:
+        if event.get("event_id") not in seen:
+            result.append(event)
+            seen.add(event.get("event_id"))
+    return result
+
+
+class MissionState(TypedDict, total=False):
+    task: dict[str, Any]
+    ava_state: str
+    task_state: str
+    task_version: int
+    attempt_id: str
+    attempt_number: int
+    repair_attempts: int
+    finding: dict[str, Any]
+    patch_digest: str
+    patch_paths: list[str]
+    patch_summary: str
+    review_request: dict[str, Any]
+    review: dict[str, Any]
+    outcome: str
+    error: str
+    events: Annotated[list[dict[str, Any]], _append_unique]
+    workspace_id: str
+    base_revision: str
+    repository_context: dict[str, str]
+    checks: list[dict[str, Any]]
+
+
+class GraphBuildError(RuntimeError):
+    pass
+
+
+def task_from_state(state: MissionState) -> TaskSpec:
+    raw = dict(state["task"])
+    from pathlib import Path
+    raw["repository_path"] = Path(raw["repository_path"])
+    if "acceptance_criteria" in raw:
+        raw["acceptance_criteria"] = tuple(raw["acceptance_criteria"])
+    if "allowed_paths" in raw:
+        raw["allowed_paths"] = tuple(raw["allowed_paths"])
+    return TaskSpec(**raw)
+
+
+def create_graph(
+    *,
+    controller: Controller,
+    workers: WorkerFactory,
+    backend: WorkerBackend | None,
+    registry: TaskRegistry,
+    artifacts: ArtifactStore,
+    checkpointer: Any,
+    workspace_manager: WorkspaceManager,
+    sandbox: BubblewrapSandbox,
+    policy_gate: PolicyGate | None = None,
+):
+    """Compile the fixed first-slice workflow with a required persistent checkpointer.
+
+    BumbleB is reached only through the external-review interrupt. This graph never
+    instantiates BumbleB, Agent7, Glow, or the memory agent as workers.
+    """
+    if checkpointer is None:
+        raise ValueError("persistent checkpointer is required")
+    worker_backend = backend or NoModelBackend()
+    authority = policy_gate or DenyAllPolicyGate()
+
+    def preflight(state: MissionState) -> dict[str, Any]:
+        task = task_from_state(state)
+        scope_digest = task_scope_digest(task)
+        verified_authorization = authority.authorize(task, scope_digest)
+        controller.preflight(task, authorization=verified_authorization)
+        expected_spec = {
+            "bug_report": task.bug_report,
+            "repository_path": str(task.repository_path.resolve()),
+            "acceptance_criteria": list(task.acceptance_criteria),
+            "allowed_paths": list(task.allowed_paths),
+            "validation_commands": [list(command) for command in task.validation_commands],
+            "scope_digest": scope_digest,
+        }
+        try:
+            record = registry.get_task(task.task_id)
+        except RegistryError:
+            registry.create_task(task.task_id, task.objective, expected_spec, task.parent_task_id)
+            record = registry.get_task(task.task_id)
+        if record["objective"] != task.objective or record["spec"] != expected_spec:
+            raise GraphBuildError("existing task ID conflicts with the approved task specification")
+        if record["state"] == TaskStatus.PROPOSED.value:
+            version = registry.transition_task(task.task_id, TaskStatus.APPROVED, record["version"])
+            record = registry.get_task(task.task_id)
+            if record["version"] != version:
+                raise GraphBuildError("task version changed during approval transition")
+        if record["state"] == TaskStatus.APPROVED.value:
+            version = registry.transition_task(task.task_id, TaskStatus.IN_PROGRESS, record["version"])
+        elif record["state"] == TaskStatus.IN_PROGRESS.value:
+            version = record["version"]
+        else:
+            raise GraphBuildError(f"task cannot run from state {record['state']}")
+        ready, reason = sandbox.probe()
+        if not ready:
+            registry.transition_task(task.task_id, TaskStatus.BLOCKED, version)
+            return {"task_state": TaskStatus.BLOCKED.value, "error": f"sandbox unavailable: {reason}",
+                    "events": [{"event_id": f"{task.task_id}:sandbox-blocked", "kind": "sandbox_blocked"}]}
+        workspace = workspace_manager.create(task.repository_path, task.task_id)
+        repo_context = workspace_manager.collect_context(workspace, task.allowed_paths)
+        return {"task_state": TaskStatus.IN_PROGRESS.value, "task_version": version,
+                "workspace_id": workspace.workspace_id, "base_revision": workspace.base_revision,
+                "repository_context": repo_context,
+                "events": [{"event_id": f"{task.task_id}:preflight", "kind": "preflight_passed", "authorization_evidence_id": verified_authorization.evidence_id}] }
+
+    def plan(state: MissionState) -> dict[str, Any]:
+        task = task_from_state(state)
+        attempt_id = state.get("attempt_id") or f"{task.task_id}-attempt-1"
+        attempt_number = state.get("attempt_number", 1)
+        try:
+            registry.create_attempt(attempt_id, task.task_id, attempt_number)
+        except Exception as exc:
+            raise GraphBuildError(f"could not create attempt record: {type(exc).__name__}") from exc
+        registry.transition_attempt(attempt_id, AttemptStatus.RUNNING)
+        return {"attempt_id": attempt_id, "attempt_number": attempt_number,
+                "events": [{"event_id": f"{attempt_id}:started", "kind": "attempt_started"}]}
+
+    def investigator(state: MissionState) -> dict[str, Any]:
+        task = task_from_state(state)
+        active, total = registry.worker_counts()
+        worker_id, role, skill = workers.create(WorkerRole.INVESTIGATOR, active=active, total_allocated=total,
+                                                depth=task.depth, worker_id=f"{state['attempt_id']}:investigator")
+        registry.create_worker(worker_id, state["attempt_id"], role.value,
+                               max_concurrent=controller.limits.max_concurrent_workers,
+                               max_total=controller.limits.max_worker_instances)
+        registry.transition_worker(worker_id, WorkerStatus.APPROVED)
+        registry.transition_worker(worker_id, WorkerStatus.RUNNING)
+        operation_id = f"{state['attempt_id']}:{role.value}:model-call"
+        registry.begin_operation(operation_id, task.task_id, "worker-model-call")
+        try:
+            result = execute_worker(worker_backend, worker_id=worker_id, role=role, task=task, skill=skill,
+                                    context={"bug_report": task.bug_report, "repository_path": str(task.repository_path),
+                                             "repository_context": state.get("repository_context", {}),
+                                             "base_revision": state.get("base_revision")},
+                                    attempt_id=state["attempt_id"])
+        except Exception as exc:
+            registry.finish_operation(operation_id, "Unknown", {"exception_type": type(exc).__name__})
+            registry.transition_worker(worker_id, WorkerStatus.FAILED, type(exc).__name__)
+            raise
+        registry.finish_operation(operation_id, "Succeeded", {"outcome": result.outcome, "usage": result.usage})
+        registry.transition_worker(worker_id, WorkerStatus.STOPPING)
+        registry.transition_worker(worker_id, WorkerStatus.RETIRED, "investigation submitted")
+        return {"finding": {"summary": result.summary, "evidence": list(result.evidence), "unresolved": list(result.unresolved)},
+                "events": [{"event_id": f"{worker_id}:retired", "kind": "worker_retired", "role": role.value}]}
+
+    def builder(state: MissionState) -> dict[str, Any]:
+        task = task_from_state(state)
+        active, total = registry.worker_counts()
+        worker_id, role, skill = workers.create(WorkerRole.BUILDER, active=active, total_allocated=total,
+                                                depth=task.depth, worker_id=f"{state['attempt_id']}:builder")
+        registry.create_worker(worker_id, state["attempt_id"], role.value,
+                               max_concurrent=controller.limits.max_concurrent_workers,
+                               max_total=controller.limits.max_worker_instances)
+        registry.transition_worker(worker_id, WorkerStatus.APPROVED)
+        registry.transition_worker(worker_id, WorkerStatus.RUNNING)
+        operation_id = f"{state['attempt_id']}:{role.value}:model-call"
+        registry.begin_operation(operation_id, task.task_id, "worker-model-call")
+        try:
+            result = execute_worker(worker_backend, worker_id=worker_id, role=role, task=task, skill=skill,
+                                    context={"finding": state.get("finding", {}), "previous_review": state.get("review"),
+                                             "previous_checks": state.get("checks", []),
+                                             "repository_context": state.get("repository_context", {}),
+                                             "base_revision": state.get("base_revision"),
+                                             "acceptance_criteria": list(task.acceptance_criteria)},
+                                    attempt_id=state["attempt_id"])
+        except Exception as exc:
+            registry.finish_operation(operation_id, "Unknown", {"exception_type": type(exc).__name__})
+            registry.transition_worker(worker_id, WorkerStatus.FAILED, type(exc).__name__)
+            raise
+        registry.finish_operation(operation_id, "Succeeded", {"outcome": result.outcome, "usage": result.usage})
+        try:
+            if result.patch is None:
+                raise GraphBuildError("builder returned no patch")
+            validate_patch_paths(result.patch, task.allowed_paths)
+            workspace = workspace_manager.resolve(state["workspace_id"], task.repository_path, state["base_revision"], task.task_id)
+            applied_paths = workspace_manager.apply_patch(workspace, result.patch, task.allowed_paths)
+            checks: list[dict[str, Any]] = []
+            for command in task.validation_commands:
+                result_check = sandbox.run(command, worktree=workspace.path)
+                log = artifacts.put_bytes(("STDOUT\n" + result_check.stdout + "\nSTDERR\n" + result_check.stderr).encode("utf-8"))
+                checks.append({"command": list(command), "exit_code": result_check.exit_code,
+                               "timed_out": result_check.timed_out, "output_truncated": result_check.output_truncated,
+                               "log_digest": log, "passed": result_check.exit_code == 0 and not result_check.timed_out and not result_check.output_truncated})
+                if not checks[-1]["passed"]:
+                    break
+            cumulative = workspace_manager.cumulative_patch(workspace)
+            digest = artifacts.put_bytes(cumulative.encode("utf-8"))
+            registry.transition_worker(worker_id, WorkerStatus.STOPPING)
+            registry.transition_worker(worker_id, WorkerStatus.RETIRED, "patch and checks submitted")
+            registry.transition_attempt(state["attempt_id"], AttemptStatus.SUBMITTED, {
+                "patch_digest": digest, "paths": list(applied_paths), "summary": result.summary, "checks": checks,
+            })
+            failed = not checks or not all(check["passed"] for check in checks)
+            return {"patch_digest": digest, "patch_paths": list(applied_paths), "patch_summary": result.summary,
+                    "checks": checks, "outcome": "repair_required" if failed else "checks_passed",
+                    "events": [{"event_id": f"{worker_id}:patch", "kind": "patch_submitted", "digest": digest,
+                                "check_count": len(checks), "checks_passed": not failed}]}
+        except Exception as exc:
+            registry.transition_worker(worker_id, WorkerStatus.FAILED, type(exc).__name__)
+            raise
+
+    def request_external_review(state: MissionState) -> dict[str, Any]:
+        # interrupt must be first; resume re-enters this node from its beginning.
+        packet = {
+            "reviewer": "BumbleB",
+            "task_id": task_from_state(state).task_id,
+            "attempt_id": state["attempt_id"],
+            "patch_digest": state["patch_digest"],
+            "patch_paths": state["patch_paths"],
+            "patch_summary": state["patch_summary"],
+            "patch_artifact_ref": f"artifact://sha256/{state['patch_digest']}",
+            "acceptance_criteria": list(task_from_state(state).acceptance_criteria),
+            "deterministic_checks": state.get("checks", []),
+        }
+        response = interrupt(packet)
+        review = ExternalReview(**response)
+        review.validate(expected_task=packet["task_id"], expected_attempt=packet["attempt_id"], expected_digest=packet["patch_digest"])
+        status = {"accepted": AcceptanceStatus.ACCEPTED,
+                  "repair_required": AcceptanceStatus.REPAIR_REQUIRED,
+                  "rejected": AcceptanceStatus.REJECTED}[review.decision]
+        acceptance_id = f"{review.task_id}:{review.attempt_id}:{review.patch_digest}:{review.decision}"
+        registry.record_acceptance(acceptance_id, review.task_id, review.attempt_id, review.patch_digest,
+                                   status, review.reviewer, list(review.evidence))
+        return {"review": response, "outcome": review.decision,
+                "events": [{"event_id": f"{acceptance_id}:review", "kind": "external_review_recorded", "reviewer": "BumbleB", "decision": review.decision}]}
+
+    def route_after_builder(state: MissionState) -> str:
+        if state.get("outcome") == "checks_passed":
+            return "review"
+        if state.get("repair_attempts", 0) < controller.limits.max_repairs:
+            return "repair"
+        return "blocked"
+
+    def route_after_review(state: MissionState) -> str:
+        decision = state.get("outcome")
+        if decision == "accepted":
+            return "complete"
+        if decision == "repair_required" and state.get("repair_attempts", 0) < controller.limits.max_repairs:
+            return "repair"
+        return "blocked"
+
+    def new_repair_attempt(state: MissionState) -> dict[str, Any]:
+        task_id = task_from_state(state).task_id
+        next_number = state.get("attempt_number", 1) + 1
+        attempt_id = f"{task_id}-attempt-{next_number}"
+        registry.create_attempt(attempt_id, task_id, next_number)
+        registry.transition_attempt(attempt_id, AttemptStatus.RUNNING)
+        return {"attempt_id": attempt_id, "attempt_number": next_number,
+                "repair_attempts": state.get("repair_attempts", 0) + 1,
+                "events": [{"event_id": f"{attempt_id}:started", "kind": "repair_attempt_started"}]}
+
+    def finish(state: MissionState) -> dict[str, Any]:
+        task = task_from_state(state)
+        current = registry.get_task(task.task_id)
+        registry.transition_task(task.task_id, TaskStatus.COMPLETED, current["version"])
+        return {"task_state": TaskStatus.COMPLETED.value,
+                "events": [{"event_id": f"{task.task_id}:completed", "kind": "task_completed"}]}
+
+    def block(state: MissionState) -> dict[str, Any]:
+        task = task_from_state(state)
+        current = registry.get_task(task.task_id)
+        if current["state"] == TaskStatus.IN_PROGRESS.value:
+            registry.transition_task(task.task_id, TaskStatus.BLOCKED, current["version"])
+        error = state.get("error") or "external review did not accept within repair limit"
+        return {"task_state": TaskStatus.BLOCKED.value, "error": error,
+                "events": [{"event_id": f"{task.task_id}:blocked", "kind": "task_blocked", "reason": error}]}
+
+    builder_graph = StateGraph(MissionState)
+    builder_graph.add_node("preflight", preflight)
+    builder_graph.add_node("plan", plan)
+    builder_graph.add_node("investigator", investigator)
+    builder_graph.add_node("builder", builder)
+    builder_graph.add_node("bumbleb_review", request_external_review)
+    builder_graph.add_node("new_repair_attempt", new_repair_attempt)
+    builder_graph.add_node("finish", finish)
+    builder_graph.add_node("block", block)
+    builder_graph.add_edge(START, "preflight")
+    builder_graph.add_edge("preflight", "plan")
+    builder_graph.add_edge("plan", "investigator")
+    builder_graph.add_edge("investigator", "builder")
+    builder_graph.add_conditional_edges("builder", route_after_builder,
+                                        {"review": "bumbleb_review", "repair": "new_repair_attempt", "blocked": "block"})
+    builder_graph.add_conditional_edges("bumbleb_review", route_after_review,
+                                        {"complete": "finish", "repair": "new_repair_attempt", "blocked": "block"})
+    builder_graph.add_edge("new_repair_attempt", "investigator")
+    builder_graph.add_edge("finish", END)
+    builder_graph.add_edge("block", END)
+    return builder_graph.compile(checkpointer=checkpointer)
+
+
+def safe_sqlite_checkpointer(connection):
+    """Create saver with pickle fallback disabled; caller owns the SQLite connection."""
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    return SqliteSaver(connection, serde=JsonPlusSerializer(pickle_fallback=False))
