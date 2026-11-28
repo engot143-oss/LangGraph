@@ -31,6 +31,7 @@ def make_task(**overrides):
         objective="Fix a known bug",
         bug_report="The sample function returns the wrong value",
         repository_path=Path("/tmp/sample-repo"),
+        source_identity="synthetic-source-identity",
         acceptance_criteria=("Known failing check passes",),
         allowed_paths=("src/",),
         validation_commands=(("/usr/bin/python3", "-m", "unittest"),),
