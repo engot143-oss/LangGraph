@@ -96,6 +96,10 @@ class TaskSpec:
             if not command or not Path(command[0]).is_absolute():
                 raise ValueError("validation commands must use a fixed absolute executable path")
         tdd_fields = (bool(self.test_paths), bool(self.test_first_command), bool(self.expected_red_marker))
+        if self.test_first_exception_reason is not None and (
+            not isinstance(self.test_first_exception_reason, str) or not self.test_first_exception_reason.strip()
+        ):
+            raise ValueError("TDD exception reason cannot be blank")
         if self.test_first_exception_reason:
             if any(tdd_fields):
                 raise ValueError("TDD exception cannot be combined with a test-first contract")
