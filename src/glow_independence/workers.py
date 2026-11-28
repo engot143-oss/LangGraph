@@ -87,8 +87,8 @@ def execute_worker(
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("worker result summary is required")
     patch = raw.get("patch")
-    if role == WorkerRole.BUILDER and not isinstance(patch, str):
-        raise ValueError("builder must return a patch string")
+    if role in {WorkerRole.TEST_AUTHOR, WorkerRole.BUILDER} and not isinstance(patch, str):
+        raise ValueError(f"{role.value} must return a patch string")
     return WorkerResult(
         worker_id=worker_id,
         task_id=task.task_id,
