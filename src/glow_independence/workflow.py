@@ -69,6 +69,8 @@ def task_from_state(state: MissionState) -> TaskSpec:
         raw["test_paths"] = tuple(raw["test_paths"])
     if "test_first_command" in raw:
         raw["test_first_command"] = tuple(raw["test_first_command"])
+    if "validation_commands" in raw:
+        raw["validation_commands"] = tuple(tuple(command) for command in raw["validation_commands"])
     return TaskSpec(**raw)
 
 
@@ -271,13 +273,13 @@ def create_graph(
         try:
             if result.patch is None:
                 raise GraphBuildError("builder returned no patch")
-            validate_patch_paths(result.patch, task.allowed_paths)
+            builder_patch_paths = validate_patch_paths(result.patch, task.allowed_paths)
             workspace = workspace_manager.resolve(state["workspace_id"], task.repository_path, state["base_revision"], task.task_id)
             applied_paths = workspace_manager.apply_patch(workspace, result.patch, task.allowed_paths)
             if not task.test_first_exception_reason:
                 if not state.get("red_test"):
                     raise GraphBuildError("builder cannot run without expected red-test evidence")
-                for path in applied_paths:
+                for path in builder_patch_paths:
                     candidate = Path(path)
                     if any(candidate == Path(test_path) or Path(test_path) in candidate.parents for test_path in task.test_paths):
                         raise GraphBuildError(f"builder patch overlaps test-author scope: {path}")
