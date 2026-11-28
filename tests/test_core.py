@@ -357,6 +357,7 @@ class CoreTests(unittest.TestCase):
         args = popen.call_args.args[0]
         triples = [args[index:index + 3] for index in range(len(args) - 2)]
         self.assertIn(["--setenv", "PYTHONDONTWRITEBYTECODE", "1"], triples)
+        self.assertIn(["--setenv", "PYTHONPYCACHEPREFIX", "/tmp/pycache"], triples)
 
     def test_sandbox_fails_closed_when_backend_is_absent(self):
         sandbox = BubblewrapSandbox(executable="glow-no-such-sandbox-binary")
