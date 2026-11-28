@@ -185,7 +185,7 @@ class CoreTests(unittest.TestCase):
         rename = "diff --git a/src/old.py b/src/new.py\nsimilarity index 100%\nrename from src/old.py\nrename to src/new.py\n"
         with self.assertRaises(CapabilityError):
             validate_patch_paths(rename, ("src/",))
-        bytecode = "--- a/src/__pycache__/value.pyc\\n+++ b/src/__pycache__/value.pyc\\n"
+        bytecode = "--- a/src/__pycache__/value.pyc\n+++ b/src/__pycache__/value.pyc\n"
         with self.assertRaises(CapabilityError):
             validate_patch_paths(bytecode, ("src/",))
 
