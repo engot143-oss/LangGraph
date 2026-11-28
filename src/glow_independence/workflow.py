@@ -63,6 +63,10 @@ def task_from_state(state: MissionState) -> TaskSpec:
         raw["acceptance_criteria"] = tuple(raw["acceptance_criteria"])
     if "allowed_paths" in raw:
         raw["allowed_paths"] = tuple(raw["allowed_paths"])
+    if "test_paths" in raw:
+        raw["test_paths"] = tuple(raw["test_paths"])
+    if "test_first_command" in raw:
+        raw["test_first_command"] = tuple(raw["test_first_command"])
     return TaskSpec(**raw)
 
 
@@ -99,6 +103,10 @@ def create_graph(
             "acceptance_criteria": list(task.acceptance_criteria),
             "allowed_paths": list(task.allowed_paths),
             "validation_commands": [list(command) for command in task.validation_commands],
+            "test_paths": list(task.test_paths),
+            "test_first_command": list(task.test_first_command),
+            "expected_red_marker": task.expected_red_marker,
+            "test_first_exception_reason": task.test_first_exception_reason,
             "scope_digest": scope_digest,
         }
         try:
