@@ -240,7 +240,7 @@ def create_graph(
 
     def route_after_investigator(state: MissionState) -> str:
         task = task_from_state(state)
-        return "builder" if task.test_first_exception_reason else "test_author"
+        return "builder" if task.test_first_exception_reason or state.get("red_test") else "test_author"
 
     def builder(state: MissionState) -> dict[str, Any]:
         task = task_from_state(state)
