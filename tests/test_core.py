@@ -20,7 +20,7 @@ from glow_independence.memory import OneWayMemoryAgent
 from glow_independence.models import AcceptanceStatus, AttemptStatus, TaskSpec, TaskStatus, WorkerRole
 from glow_independence.policy import VerifiedAuthorization
 from glow_independence.registry import RegistryError, StaleUpdate, TaskRegistry
-from glow_independence.sandbox import BubblewrapSandbox, SandboxUnavailable
+from glow_independence.sandbox import BubblewrapSandbox, CommandResult, SandboxUnavailable
 from glow_independence.workers import SkillCatalog, WorkerFactory
 from glow_independence.workspace import WorkspaceError, WorkspaceManager
 from glow_independence.workflow import classify_expected_red
