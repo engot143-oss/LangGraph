@@ -45,8 +45,9 @@ TEST_PATCH = """diff --git a/tests/test_sample.py b/tests/test_sample.py
 new file mode 100644
 --- /dev/null
 +++ b/tests/test_sample.py
-@@ -0,0 +1,5 @@
-+import unittest
+@@ -0,0 +1,6 @@
++import sys
++sys.path.insert(0, "src")
 +from sample import value
 +
 +class TestValue(unittest.TestCase):
@@ -89,6 +90,24 @@ class _FakeBackend:
         return {"summary": "Synthetic scoped patch", "patch": self.patches.pop(0)}
 
 
+class _ControlledCommandSandbox:
+    """Runs only deterministic commands in the synthetic integration worktree."""
+
+    def probe(self):
+        return True, "controlled synthetic test runner"
+
+    def run(self, argv, *, worktree, cwd=None):
+        completed = subprocess.run(
+            argv,
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return CommandResult(tuple(argv), completed.returncode, completed.stdout, completed.stderr, False, False)
+
+
 class _FakeSandbox:
     """Test double: records checks but never executes repository-provided commands."""
 
@@ -114,6 +133,7 @@ class _Harness:
         exit_codes: tuple[int, ...] = (0,),
         max_repairs: int = 2,
         deny: bool = False,
+        execute_controlled_commands: bool = False,
     ) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -162,7 +182,7 @@ class _Harness:
             "repair_attempts": 0,
         }
         self.backend = _FakeBackend(patches)
-        self.sandbox = _FakeSandbox(exit_codes)
+        self.sandbox = _ControlledCommandSandbox() if execute_controlled_commands else _FakeSandbox(exit_codes)
         self.controller = Controller(Limits(max_repairs=max_repairs))
         self.deny = deny
         self.workspace_root = self.root / "workspaces"
@@ -318,6 +338,40 @@ class LangGraphIntegrationTests(unittest.TestCase):
         self.assertEqual(pending["checks"][0]["command"], list(harness.task.test_first_command))
         packet = pending["__interrupt__"][0].value
         self.assertEqual(packet["test_first_red_evidence"], pending["red_test"])
+
+    def test_tdd_red_and_green_are_observed_in_synthetic_repository(self):
+        harness = self.make_harness(execute_controlled_commands=True)
+        tdd_task = replace(
+            harness.task,
+            allowed_paths=("src/", "tests/"),
+            test_paths=("tests/",),
+            test_first_command=("/usr/bin/python3", "-m", "unittest", "discover", "-s", "tests"),
+            expected_red_marker="AssertionError: 1 != 2",
+            test_first_exception_reason=None,
+            approved=False,
+            approved_action_digest=None,
+        )
+        digest = task_scope_digest(tdd_task)
+        harness.task = replace(tdd_task, approved=True, approved_action_digest=digest)
+        harness.task_state["task"].update({
+            "allowed_paths": list(harness.task.allowed_paths),
+            "test_paths": list(harness.task.test_paths),
+            "test_first_command": list(harness.task.test_first_command),
+            "expected_red_marker": harness.task.expected_red_marker,
+            "test_first_exception_reason": None,
+            "approved_action_digest": digest,
+        })
+
+        pending = harness.graph.invoke(harness.task_state, harness.config)
+
+        self.assertEqual(
+            harness.backend.calls,
+            [WorkerRole.INVESTIGATOR, WorkerRole.TEST_AUTHOR, WorkerRole.BUILDER],
+        )
+        self.assertEqual(pending["red_test"]["expected_red_marker"], "AssertionError: 1 != 2")
+        self.assertNotEqual(pending["red_test"]["exit_code"], 0)
+        self.assertEqual(pending["checks"][0]["exit_code"], 0)
+        self.assertTrue(pending["checks"][0]["passed"])
 
     def test_wrong_red_marker_blocks_builder(self):
         from glow_independence.workflow import GraphBuildError
