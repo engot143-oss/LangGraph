@@ -60,12 +60,12 @@ def _aware_utc(value: datetime, label: str) -> datetime:
 
 
 class LeaseAuthority:
-    SUPPORTED_CAPABILITIES = frozenset({"read_repo"})
-
     """Local lease enforcement backed by the TaskRegistry SQLite database.
 
     No graph, tool, model, or external dispatch integration is performed here.
     """
+
+    SUPPORTED_CAPABILITIES = frozenset({"read_repo"})
 
     def __init__(
         self,
