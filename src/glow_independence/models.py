@@ -57,6 +57,7 @@ class TaskSpec:
     objective: str
     bug_report: str
     repository_path: Path
+    source_identity: str | None = None
     acceptance_criteria: tuple[str, ...]
     allowed_paths: tuple[str, ...] = ()
     validation_commands: tuple[tuple[str, ...], ...] = ()
@@ -76,6 +77,8 @@ class TaskSpec:
             raise ValueError("task_id must be 1-80 safe ASCII letters, digits, underscores, or hyphens")
         if not self.objective.strip() or not self.bug_report.strip():
             raise ValueError("objective and bug_report are required")
+        if not isinstance(self.source_identity, str) or not self.source_identity.strip():
+            raise ValueError("task must be bound to a source identity")
         if self.depth < 0 or self.depth > 2:
             raise ValueError("task depth must be between 0 and 2")
         if self.budget_limit_usd < 0:
