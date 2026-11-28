@@ -129,6 +129,19 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(evidence["expected_red_verified"])
         self.assertEqual(evidence["reason"], "UNRELATED_OR_INFRASTRUCTURE_FAILURE")
 
+    def test_expected_red_rejects_marker_printed_inside_unrelated_failure_block(self):
+        result = CommandResult(
+            ("python", "-m", "unittest"), 1,
+            "FAIL: test_value (tests.test_sample.TestValue)\\n"
+            "expected marker printed by test setup\\n"
+            "AssertionError: different assertion failed\\n"
+            "Ran 1 test in 0.001s\\nFAILED (failures=1)\\n",
+            "", False, False,
+        )
+        evidence = self.classify_red(result, "expected marker")
+        self.assertFalse(evidence["expected_red_verified"])
+        self.assertEqual(evidence["reason"], "EXPECTED_MARKER_NOT_IN_ASSERTION")
+
     def test_expected_red_timeout_before_or_after_marker_is_incomplete(self):
         for output in ("", "FAIL: test_value\nAssertionError: expected\n"):
             with self.subTest(output=output):
