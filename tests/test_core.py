@@ -68,6 +68,11 @@ class CoreTests(unittest.TestCase):
         )
         self.assertNotEqual(task_scope_digest(contract), task_scope_digest(changed))
 
+    def test_scope_digest_binds_source_identity(self):
+        first = make_task(source_identity="revision-and-tree:one")
+        changed = make_task(source_identity="revision-and-tree:two")
+        self.assertNotEqual(task_scope_digest(first), task_scope_digest(changed))
+
     def test_task_requires_complete_tdd_contract_or_explicit_exception(self):
         with self.assertRaisesRegex(ValueError, "complete test-first contract"):
             make_task(test_first_exception_reason=None).validate()
