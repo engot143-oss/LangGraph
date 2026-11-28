@@ -165,6 +165,33 @@ class TaskLeaseHierarchyTests(unittest.TestCase):
         self.assertEqual(operation_states, {"r": "CANCELLED", "d": "UNKNOWN"})
         self.assertFalse(self.authority.claim_dispatch(grandchild.lease_id, "d"))
 
+    def test_policy_version_change_revokes_the_entire_lease_tree(self) -> None:
+        root = self.root_lease()
+        child = self.child_lease(self.authority, root.lease_id, budget=3)
+        self.reserve(self.authority, root.lease_id, "policy-root")
+        self.reserve(self.authority, child.lease_id, "policy-child")
+        self.provider.envelope = SimpleNamespace(
+            policy_version="synthetic-budget-policy-2",
+            scope_digest=self.digest,
+            allowed_capabilities=frozenset({"read_repo"}),
+            max_tool_calls=5,
+            expires_at=self.now + timedelta(hours=1),
+            source="synthetic-test-policy",
+            evidence_id="changed-policy-evidence",
+        )
+        self.assertFalse(self.authority.claim_dispatch(root.lease_id, "policy-root"))
+        states = self.registry.conn.execute(
+            "SELECT lease_id,state FROM task_leases WHERE lease_id IN (?,?)",
+            (root.lease_id, child.lease_id),
+        ).fetchall()
+        self.assertEqual({row["state"] for row in states}, {"REVOKED"})
+        self.assertEqual(
+            self.registry.conn.execute(
+                "SELECT state FROM lease_operations WHERE operation_id='policy-child'"
+            ).fetchone()["state"],
+            "CANCELLED",
+        )
+
     def test_schema_upgrade_preserves_existing_v01_lease_and_operation_rows(self) -> None:
         legacy_path = Path(self.tmp.name) / "legacy.sqlite"
         legacy = TaskRegistry(legacy_path)
