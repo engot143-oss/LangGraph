@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -94,22 +95,108 @@ class WorkspaceManager:
             raise WorkspaceError("workspace base revision changed unexpectedly")
         return IsolatedWorkspace(workspace_id, path, source_path.resolve(), base_revision, task_id)
 
+    @staticmethod
+    def _snapshot_worktree(root: Path) -> dict[str, tuple[str, bytes | str, int]]:
+        snapshot: dict[str, tuple[str, bytes | str, int]] = {}
+        total = 0
+        for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+            current_path = Path(current)
+            relative_dir = current_path.relative_to(root)
+            if relative_dir == Path(".") and ".git" in dirs:
+                dirs.remove(".git")
+            for name in list(dirs):
+                path = current_path / name
+                relative = path.relative_to(root).as_posix()
+                mode = stat.S_IMODE(path.lstat().st_mode)
+                if path.is_symlink():
+                    dirs.remove(name)
+                    snapshot[relative] = ("symlink", os.readlink(path), mode)
+                else:
+                    snapshot[relative] = ("dir", "", mode)
+            for name in files:
+                path = current_path / name
+                relative = path.relative_to(root).as_posix()
+                mode = stat.S_IMODE(path.lstat().st_mode)
+                if path.is_symlink():
+                    snapshot[relative] = ("symlink", os.readlink(path), mode)
+                else:
+                    data = path.read_bytes()
+                    total += len(data)
+                    if total > 256_000_000:
+                        raise WorkspaceError("workspace exceeds safe patch snapshot size")
+                    snapshot[relative] = ("file", data, mode)
+        return snapshot
+
+    @staticmethod
+    def _restore_worktree(root: Path, snapshot: dict[str, tuple[str, bytes | str, int]]) -> None:
+        current_paths = [
+            path for path in root.rglob("*")
+            if ".git" not in path.relative_to(root).parts
+        ]
+        for path in sorted(current_paths, key=lambda item: len(item.parts), reverse=True):
+            relative = path.relative_to(root).as_posix()
+            old = snapshot.get(relative)
+            current_kind = "symlink" if path.is_symlink() else ("dir" if path.is_dir() else "file")
+            if old is None or old[0] != current_kind:
+                if current_kind == "dir":
+                    try:
+                        path.rmdir()
+                    except OSError:
+                        pass
+                else:
+                    path.unlink(missing_ok=True)
+
+        for relative, (kind, value, mode) in sorted(snapshot.items(), key=lambda item: item[0].count("/")):
+            path = root / relative
+            if kind == "dir":
+                path.mkdir(parents=True, exist_ok=True)
+                path.chmod(mode)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.exists():
+                shutil.rmtree(path)
+            if kind == "symlink":
+                path.symlink_to(str(value))
+            else:
+                path.write_bytes(bytes(value))
+                path.chmod(mode)
+
     def apply_patch(self, workspace: IsolatedWorkspace, patch: str, allowed_paths: tuple[str, ...]) -> tuple[str, ...]:
         if len(patch.encode("utf-8")) > 2_000_000:
             raise WorkspaceError("patch exceeds size limit")
         patch_paths = set(validate_patch_paths(patch, allowed_paths))
+        for relative in patch_paths:
+            candidate = workspace.path
+            for part in Path(relative).parts:
+                candidate = candidate / part
+                if candidate.is_symlink():
+                    raise WorkspaceError(f"patch path traverses an existing symlink: {relative}")
+            resolved = candidate.resolve(strict=False)
+            if workspace.path not in resolved.parents:
+                raise WorkspaceError(f"patch path escapes the workspace: {relative}")
         before = set(self.changed_paths(workspace))
+        snapshot = self._snapshot_worktree(workspace.path)
         fd, patch_temp = tempfile.mkstemp(prefix="glow-candidate-", suffix=".patch", dir=self.root)
         os.close(fd)
         patch_file = Path(patch_temp)
-        patch_file.write_text(patch, encoding="utf-8")
         try:
+            patch_file.write_text(patch, encoding="utf-8")
             self._git(["apply", "--check", str(patch_file)], cwd=workspace.path)
             self._git(["apply", str(patch_file)], cwd=workspace.path)
             observed = set(self.changed_paths(workspace))
             if observed != before | patch_paths:
                 raise WorkspaceError(f"applied paths differ from validated paths: {sorted(observed)!r}")
             return tuple(sorted(observed))
+        except Exception as exc:
+            try:
+                self._restore_worktree(workspace.path, snapshot)
+            except Exception as rollback_error:
+                raise WorkspaceError(
+                    f"patch failed and workspace rollback failed: {type(rollback_error).__name__}"
+                ) from exc
+            raise
         finally:
             patch_file.unlink(missing_ok=True)
 
