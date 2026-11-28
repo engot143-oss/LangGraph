@@ -52,6 +52,13 @@ new file mode 100644
 +class TestValue(unittest.TestCase):
 +    def test_value_is_corrected(self): self.assertEqual(value(), 2)  # RED_EXPECTED
 """
+TEST_EDIT_PATCH = """diff --git a/tests/test_sample.py b/tests/test_sample.py
+--- a/tests/test_sample.py
++++ b/tests/test_sample.py
+@@ -5 +5 @@
+-    def test_value_is_corrected(self): self.assertEqual(value(), 2)  # RED_EXPECTED
++    def test_value_is_corrected(self): self.assertEqual(value(), 2)  # modified by builder
+"""
 
 
 class _AllowExactScope:
@@ -311,6 +318,69 @@ class LangGraphIntegrationTests(unittest.TestCase):
         self.assertEqual(pending["checks"][0]["command"], list(harness.task.test_first_command))
         packet = pending["__interrupt__"][0].value
         self.assertEqual(packet["test_first_red_evidence"], pending["red_test"])
+
+    def test_wrong_red_marker_blocks_builder(self):
+        from glow_independence.workflow import GraphBuildError
+
+        harness = self.make_harness(exit_codes=(1,))
+        tdd_task = replace(
+            harness.task,
+            allowed_paths=("src/", "tests/"),
+            test_paths=("tests/",),
+            test_first_command=("/usr/bin/python3", "-m", "unittest", "discover", "-s", "tests"),
+            expected_red_marker="EXPECTED_DIFFERENT_FAILURE",
+            test_first_exception_reason=None,
+            approved=False,
+            approved_action_digest=None,
+        )
+        digest = task_scope_digest(tdd_task)
+        harness.task = replace(tdd_task, approved=True, approved_action_digest=digest)
+        harness.task_state["task"].update({
+            "allowed_paths": list(harness.task.allowed_paths),
+            "test_paths": list(harness.task.test_paths),
+            "test_first_command": list(harness.task.test_first_command),
+            "expected_red_marker": harness.task.expected_red_marker,
+            "test_first_exception_reason": None,
+            "approved_action_digest": digest,
+        })
+
+        with self.assertRaisesRegex(GraphBuildError, "expected-red marker"):
+            harness.graph.invoke(harness.task_state, harness.config)
+
+        self.assertEqual(harness.backend.calls, [WorkerRole.INVESTIGATOR, WorkerRole.TEST_AUTHOR])
+
+    def test_builder_cannot_change_test_author_scope(self):
+        from glow_independence.workflow import GraphBuildError
+
+        harness = self.make_harness(patches=(TEST_EDIT_PATCH,), exit_codes=(1,))
+        tdd_task = replace(
+            harness.task,
+            allowed_paths=("src/", "tests/"),
+            test_paths=("tests/",),
+            test_first_command=("/usr/bin/python3", "-m", "unittest", "discover", "-s", "tests"),
+            expected_red_marker="RED_EXPECTED",
+            test_first_exception_reason=None,
+            approved=False,
+            approved_action_digest=None,
+        )
+        digest = task_scope_digest(tdd_task)
+        harness.task = replace(tdd_task, approved=True, approved_action_digest=digest)
+        harness.task_state["task"].update({
+            "allowed_paths": list(harness.task.allowed_paths),
+            "test_paths": list(harness.task.test_paths),
+            "test_first_command": list(harness.task.test_first_command),
+            "expected_red_marker": harness.task.expected_red_marker,
+            "test_first_exception_reason": None,
+            "approved_action_digest": digest,
+        })
+
+        with self.assertRaisesRegex(GraphBuildError, "overlaps test-author scope"):
+            harness.graph.invoke(harness.task_state, harness.config)
+
+        self.assertEqual(
+            harness.backend.calls,
+            [WorkerRole.INVESTIGATOR, WorkerRole.TEST_AUTHOR, WorkerRole.BUILDER],
+        )
 
     def test_checkpoint_survives_reopen_and_matching_review_completes_once(self):
         harness = self.make_harness()
