@@ -70,6 +70,8 @@ class CoreTests(unittest.TestCase):
     def test_task_requires_complete_tdd_contract_or_explicit_exception(self):
         with self.assertRaisesRegex(ValueError, "complete test-first contract"):
             make_task(test_first_exception_reason=None).validate()
+        with self.assertRaisesRegex(ValueError, "exception reason cannot be blank"):
+            make_task(test_first_exception_reason="   ").validate()
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             make_task(
                 test_paths=("tests/",),
