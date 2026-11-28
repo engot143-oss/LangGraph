@@ -12,7 +12,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from glow_independence.controller import Controller, Limits, task_scope_digest
+from glow_independence.controller import CapabilityError, Controller, Limits, task_scope_digest
 from glow_independence.models import TaskSpec, WorkerRole
 from glow_independence.policy import DenyAllPolicyGate, VerifiedAuthorization
 from glow_independence.sandbox import CommandResult
@@ -494,13 +494,13 @@ class LangGraphIntegrationTests(unittest.TestCase):
                 self.assertEqual(workspace_snapshot(workspace.path), before_snapshot)
 
     def test_test_author_rejects_mixed_patch_without_workspace_mutation(self):
-        from glow_independence.workflow import GraphBuildError
+        from glow_independence.controller import CapabilityError
 
         for test_patch in (TEST_AUTHOR_MIXED_ALLOWED_FIRST, TEST_AUTHOR_MIXED_FORBIDDEN_FIRST):
             with self.subTest(test_patch=test_patch[:40]):
                 harness = self.make_harness(test_patch=test_patch)
                 configure_tdd_task(harness)
-                with self.assertRaisesRegex(GraphBuildError, "outside approved scope"):
+                with self.assertRaisesRegex(CapabilityError, "outside approved scope"):
                     harness.graph.invoke(harness.task_state, harness.config)
 
                 workspace_paths = list(harness.workspace_root.iterdir())
