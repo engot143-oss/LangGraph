@@ -32,7 +32,8 @@ def make_task(**overrides):
         repository_path=Path("/tmp/sample-repo"),
         acceptance_criteria=("Known failing check passes",),
         allowed_paths=("src/",),
-        validation_commands=(("/usr/bin/python3", "-m", "unittest"),),
+        validation_commands=(("/usr/bin/python3", "-m", "unittest"),)
+        test_first_exception_reason="Synthetic core unit fixture; test-first execution is covered separately.",,
     )
     values.update(overrides)
     task = TaskSpec(**values)
