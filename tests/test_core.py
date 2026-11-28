@@ -176,6 +176,14 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(CapabilityError):
             validate_patch_paths("--- a/tests/test_x.py\n+++ b/tests/test_x.py\n", ("src/",))
         self.assertEqual(validate_patch_paths("--- a/src/a.py\n+++ b/src/a.py\n", ("src/",)), ("src/a.py",))
+        deletion = "diff --git a/src/old.py b/src/old.py\ndeleted file mode 100644\n--- a/src/old.py\n+++ /dev/null\n"
+        self.assertEqual(validate_patch_paths(deletion, ("src/",)), ("src/old.py",))
+        symlink = "diff --git a/src/link b/src/link\nnew file mode 120000\n--- /dev/null\n+++ b/src/link\n"
+        with self.assertRaises(CapabilityError):
+            validate_patch_paths(symlink, ("src/",))
+        rename = "diff --git a/src/old.py b/src/new.py\nsimilarity index 100%\nrename from src/old.py\nrename to src/new.py\n"
+        with self.assertRaises(CapabilityError):
+            validate_patch_paths(rename, ("src/",))
 
     def test_artifact_is_content_addressed_and_verified(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -260,6 +268,50 @@ class CoreTests(unittest.TestCase):
             self.assertIn("return 2", manager.cumulative_patch(workspace))
             manager.cleanup(workspace, {workspace.workspace_id})
             self.assertFalse(workspace.path.exists())
+
+    def test_workspace_patch_failure_rolls_back_every_changed_file(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            source.mkdir()
+            subprocess.run(["git", "init", str(source)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
+            (source / "src").mkdir()
+            source_file = source / "src" / "hello.py"
+            source_file.write_text("def value():\\n    return 1\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(source), "add", "src/hello.py"], check=True)
+            subprocess.run(["git", "-C", str(source), "commit", "-m", "base"], check=True, capture_output=True)
+            manager = WorkspaceManager(root / "workspaces")
+            workspace = manager.create(source, "task-rollback")
+            original_bytes = (workspace.path / "src" / "hello.py").read_bytes()
+            before_paths = manager.changed_paths(workspace)
+            candidate = """diff --git a/src/hello.py b/src/hello.py
+--- a/src/hello.py
++++ b/src/hello.py
+@@ -1,2 +1,2 @@
+ def value():
+-    return 1
++    return 2
+"""
+            git = manager._git
+
+            def fail_after_apply(args, *, cwd=None):
+                result = git(args, cwd=cwd)
+                if args[:2] == ["apply", "--check"]:
+                    return result
+                if args[:1] == ["apply"]:
+                    raise WorkspaceError("simulated failure after file mutation")
+                return result
+
+            with patch.object(manager, "_git", side_effect=fail_after_apply):
+                with self.assertRaisesRegex(WorkspaceError, "simulated failure"):
+                    manager.apply_patch(workspace, candidate, ("src/",))
+
+            self.assertEqual((workspace.path / "src" / "hello.py").read_bytes(), original_bytes)
+            self.assertEqual(manager.changed_paths(workspace), before_paths)
 
     def test_sandbox_disables_python_bytecode_for_fresh_test_reruns(self):
         sandbox = BubblewrapSandbox(executable="/usr/bin/true")
