@@ -330,7 +330,7 @@ class LangGraphIntegrationTests(unittest.TestCase):
 
         harness = self.make_harness()
         source = harness.repo / "src" / "sample.py"
-        source.write_text("def value():\\n    return 99\\n", encoding="utf-8")
+        source.write_text("def value():\n    return 99\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(harness.repo), "add", "src/sample.py"], check=True)
         subprocess.run(
             ["git", "-C", str(harness.repo), "commit", "-m", "changed source after approval"],
@@ -538,7 +538,7 @@ class LangGraphIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual(harness.workspace_manager.changed_paths(workspace), ())
                 self.assertEqual(workspace_snapshot(workspace.path), {
-                    "src/sample.py": hashlib.sha256(b"def value():\\n    return 1\\n").hexdigest(),
+                    "src/sample.py": hashlib.sha256(b"def value():\n    return 1\n").hexdigest(),
                 })
 
     def test_checkpoint_survives_reopen_and_matching_review_completes_once(self):
