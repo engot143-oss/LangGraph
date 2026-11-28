@@ -617,13 +617,17 @@ class LangGraphIntegrationTests(unittest.TestCase):
         self.assertEqual(len(second["__interrupt__"]), 1)
         second_packet = second["__interrupt__"][0].value
         self.assertEqual(second_packet["attempt_id"], "integration-001-attempt-2")
+        self.assertEqual(second["repair_attempts"], 1)
+        calls_before_reopen = len(harness.backend.calls)
 
+        harness.reopen_runtime()
         completed = harness.graph.invoke(
             self.resume_command(self.review(second_packet)),
             harness.config,
         )
         self.assertEqual(completed["task_state"], "Completed")
-        self.assertEqual(len(harness.backend.calls), 4)
+        self.assertEqual(completed["repair_attempts"], 1)
+        self.assertEqual(len(harness.backend.calls), calls_before_reopen)
 
     def test_rejected_review_blocks_task(self):
         harness = self.make_harness()
