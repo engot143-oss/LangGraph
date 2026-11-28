@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 import shutil
@@ -119,6 +121,114 @@ class WorkspaceManager:
             shutil.rmtree(destination, ignore_errors=True)
             raise
 
+    def _transaction_path(self, workspace_id: str) -> Path:
+        return self.root / f".{workspace_id}.rollback.json"
+
+    @staticmethod
+    def _fsync_directory(directory: Path) -> None:
+        try:
+            fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    def _persist_transaction(
+        self,
+        workspace: IsolatedWorkspace,
+        snapshot: dict[str, tuple[str, bytes | str, int]],
+    ) -> None:
+        """Durably journal the pre-patch tree so restart can undo a partial apply."""
+        entries: dict[str, dict[str, object]] = {}
+        for relative, (kind, value, mode) in snapshot.items():
+            entry: dict[str, object] = {"kind": kind, "mode": mode}
+            if kind == "file":
+                entry["value"] = base64.b64encode(bytes(value)).decode("ascii")
+            else:
+                entry["value"] = value
+            entries[relative] = entry
+        payload = json.dumps(
+            {
+                "version": 1,
+                "workspace_id": workspace.workspace_id,
+                "base_revision": workspace.base_revision,
+                "snapshot": entries,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        fd, temp_name = tempfile.mkstemp(prefix=".rollback-", suffix=".tmp", dir=self.root)
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, self._transaction_path(workspace.workspace_id))
+            self._fsync_directory(self.root)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    def _remove_transaction(self, workspace_id: str) -> None:
+        journal = self._transaction_path(workspace_id)
+        journal.unlink(missing_ok=True)
+        self._fsync_directory(self.root)
+
+    def _recover_transaction(
+        self, workspace_id: str, workspace_path: Path, base_revision: str
+    ) -> None:
+        """Restore the pre-patch snapshot before a recovered workspace can be used."""
+        journal = self._transaction_path(workspace_id)
+        if not journal.exists():
+            return
+        try:
+            if journal.stat().st_size > 400_000_000:
+                raise WorkspaceError("patch recovery journal exceeds safe size")
+            record = json.loads(journal.read_text(encoding="utf-8"))
+            if (
+                record.get("version") != 1
+                or record.get("workspace_id") != workspace_id
+                or record.get("base_revision") != base_revision
+                or not isinstance(record.get("snapshot"), dict)
+            ):
+                raise WorkspaceError("patch recovery journal does not match workspace")
+            snapshot: dict[str, tuple[str, bytes | str, int]] = {}
+            for relative, entry in record["snapshot"].items():
+                pure = Path(relative)
+                if (
+                    not relative
+                    or pure.is_absolute()
+                    or ".." in pure.parts
+                    or ".git" in pure.parts
+                    or pure.as_posix() != relative
+                    or not isinstance(entry, dict)
+                ):
+                    raise WorkspaceError("patch recovery journal contains an unsafe path")
+                kind = entry.get("kind")
+                mode = entry.get("mode")
+                value = entry.get("value")
+                if kind not in {"file", "dir", "symlink"} or not isinstance(mode, int) or not 0 <= mode <= 0o7777:
+                    raise WorkspaceError("patch recovery journal contains invalid metadata")
+                if kind == "file":
+                    if not isinstance(value, str):
+                        raise WorkspaceError("patch recovery journal contains invalid file data")
+                    value = base64.b64decode(value, validate=True)
+                elif kind == "symlink" and not isinstance(value, str):
+                    raise WorkspaceError("patch recovery journal contains invalid symlink data")
+                elif kind == "dir":
+                    value = ""
+                snapshot[relative] = (kind, value, mode)
+            self._restore_worktree(workspace_path, snapshot)
+            self._remove_transaction(workspace_id)
+        except WorkspaceError:
+            raise
+        except Exception as exc:
+            raise WorkspaceError(f"patch recovery failed: {type(exc).__name__}") from exc
+
     def resolve(self, workspace_id: str, source_path: Path, base_revision: str, task_id: str) -> IsolatedWorkspace:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}-[a-f0-9]{16}", workspace_id):
             raise WorkspaceError("invalid framework workspace id")
@@ -128,6 +238,7 @@ class WorkspaceManager:
         observed = self._git(["rev-parse", "HEAD"], cwd=path)
         if observed != base_revision:
             raise WorkspaceError("workspace base revision changed unexpectedly")
+        self._recover_transaction(workspace_id, path, base_revision)
         return IsolatedWorkspace(workspace_id, path, source_path.resolve(), base_revision, task_id)
 
     @staticmethod
@@ -199,6 +310,7 @@ class WorkspaceManager:
                 path.chmod(mode)
 
     def apply_patch(self, workspace: IsolatedWorkspace, patch: str, allowed_paths: tuple[str, ...]) -> tuple[str, ...]:
+        self._recover_transaction(workspace.workspace_id, workspace.path, workspace.base_revision)
         if len(patch.encode("utf-8")) > 2_000_000:
             raise WorkspaceError("patch exceeds size limit")
         patch_paths = set(validate_patch_paths(patch, allowed_paths))
@@ -216,6 +328,7 @@ class WorkspaceManager:
         fd, patch_temp = tempfile.mkstemp(prefix="glow-candidate-", suffix=".patch", dir=self.root)
         os.close(fd)
         patch_file = Path(patch_temp)
+        transaction_active = False
         try:
             patch_file.write_text(patch, encoding="utf-8")
             try:
@@ -229,18 +342,24 @@ class WorkspaceManager:
                 if not patch_paths.issubset(observed):
                     raise apply_check_error
                 return tuple(sorted(observed))
+            self._persist_transaction(workspace, snapshot)
+            transaction_active = True
             self._git(["apply", str(patch_file)], cwd=workspace.path)
             observed = set(self.changed_paths(workspace))
             if observed != before | patch_paths:
                 raise WorkspaceError(f"applied paths differ from validated paths: {sorted(observed)!r}")
+            self._remove_transaction(workspace.workspace_id)
+            transaction_active = False
             return tuple(sorted(observed))
         except Exception as exc:
-            try:
-                self._restore_worktree(workspace.path, snapshot)
-            except Exception as rollback_error:
-                raise WorkspaceError(
-                    f"patch failed and workspace rollback failed: {type(rollback_error).__name__}"
-                ) from exc
+            if transaction_active:
+                try:
+                    self._restore_worktree(workspace.path, snapshot)
+                    self._remove_transaction(workspace.workspace_id)
+                except Exception as rollback_error:
+                    raise WorkspaceError(
+                        f"patch failed and workspace rollback failed: {type(rollback_error).__name__}"
+                    ) from exc
             raise
         finally:
             patch_file.unlink(missing_ok=True)

@@ -87,7 +87,6 @@ def task_scope_digest(task: TaskSpec) -> str:
         "bug_report": task.bug_report,
         "repository_path": str(task.repository_path.resolve()),
         "source_identity": task.source_identity,
-        "source_identity": task.source_identity,
         "acceptance_criteria": list(task.acceptance_criteria),
         "allowed_paths": list(task.allowed_paths),
         "validation_commands": [list(command) for command in task.validation_commands],

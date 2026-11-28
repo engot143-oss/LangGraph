@@ -308,6 +308,142 @@ class CoreTests(unittest.TestCase):
             manager.cleanup(workspace, {workspace.workspace_id})
             self.assertFalse(workspace.path.exists())
 
+    def test_workspace_recovers_partial_patch_after_hard_process_termination(self):
+        import subprocess
+        import sys
+        import time
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            source.mkdir()
+            subprocess.run(["git", "init", str(source)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
+            (source / "src").mkdir()
+            (source / "src" / "one.py").write_text("value = 1\\n", encoding="utf-8")
+            (source / "src" / "two.py").write_text("value = 10\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(source), "add", "src"], check=True)
+            subprocess.run(["git", "-C", str(source), "commit", "-m", "base"], check=True, capture_output=True)
+            manager = WorkspaceManager(root / "workspaces")
+            workspace = manager.create(source, "task-crash")
+            before = {
+                "src/one.py": (workspace.path / "src" / "one.py").read_bytes(),
+                "src/two.py": (workspace.path / "src" / "two.py").read_bytes(),
+            }
+            patch_text = """diff --git a/src/one.py b/src/one.py
+--- a/src/one.py
++++ b/src/one.py
+@@ -1 +1 @@
+-value = 1
++value = 2
+diff --git a/src/two.py b/src/two.py
+--- a/src/two.py
++++ b/src/two.py
+@@ -1 +1 @@
+-value = 10
++value = 20
+"""
+            patch_file = root / "candidate.patch"
+            patch_file.write_text(patch_text, encoding="utf-8")
+            ready_file = root / "partial-apply-ready"
+            child = r"""
+import sys
+import time
+from pathlib import Path
+from glow_independence.workspace import WorkspaceManager
+
+manager_root = Path(sys.argv[1])
+workspace_id = sys.argv[2]
+source = Path(sys.argv[3])
+task_id = sys.argv[4]
+patch_path = Path(sys.argv[5])
+ready_path = Path(sys.argv[6])
+manager = WorkspaceManager(manager_root)
+workspace = manager.resolve(workspace_id, source, sys.argv[7], task_id)
+original_git = manager._git
+
+def interrupt_after_first_file(args, *, cwd=None):
+    if args[:1] == ["apply"] and "--check" not in args:
+        full_patch = Path(args[-1]).read_text(encoding="utf-8")
+        first_file_patch = "diff --git " + full_patch.split("diff --git ", 1)[1].split("diff --git ", 1)[0]
+        partial_path = manager_root / "first-only.patch"
+        partial_path.write_text(first_file_patch, encoding="utf-8")
+        original_git(["apply", str(partial_path)], cwd=cwd)
+        ready_path.write_text("partial", encoding="utf-8")
+        while True:
+            time.sleep(10)
+    return original_git(args, cwd=cwd)
+
+manager._git = interrupt_after_first_file
+manager.apply_patch(workspace, patch_path.read_text(encoding="utf-8"), ("src/",))
+"""
+            # Kill after the child has applied only the first file of the multi-file patch.
+            process = subprocess.Popen(
+                [
+                    sys.executable, "-c", child,
+                    str(manager.root), workspace.workspace_id, str(source), workspace.task_id,
+                    str(patch_file), str(ready_file), workspace.base_revision,
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            deadline = time.monotonic() + 10
+            while not ready_file.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if not ready_file.exists():
+                stdout, stderr = process.communicate(timeout=5)
+                self.fail(f"child did not reach partial apply state: {stdout} {stderr}")
+            self.assertEqual((workspace.path / "src" / "one.py").read_text(encoding="utf-8"), "value = 2\\n")
+            self.assertEqual((workspace.path / "src" / "two.py").read_bytes(), before["src/two.py"])
+            self.assertTrue(manager._transaction_path(workspace.workspace_id).exists())
+            process.kill()
+            process.wait(timeout=5)
+            self.assertNotEqual(process.returncode, 0)
+
+            recovered = manager.resolve(workspace.workspace_id, source, workspace.base_revision, workspace.task_id)
+            self.assertEqual(
+                {
+                    "src/one.py": (recovered.path / "src" / "one.py").read_bytes(),
+                    "src/two.py": (recovered.path / "src" / "two.py").read_bytes(),
+                },
+                before,
+            )
+            self.assertEqual(manager.changed_paths(recovered), ())
+            self.assertFalse(manager._transaction_path(workspace.workspace_id).exists())
+
+    def test_workspace_patch_rejects_existing_symlink_traversal(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            source.mkdir()
+            subprocess.run(["git", "init", str(source)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
+            (source / "src").mkdir()
+            (source / "src" / "safe.py").write_text("value = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(source), "add", "src"], check=True)
+            subprocess.run(["git", "-C", str(source), "commit", "-m", "base"], check=True, capture_output=True)
+            manager = WorkspaceManager(root / "workspaces")
+            workspace = manager.create(source, "task-symlink")
+            outside = root / "outside"
+            outside.mkdir()
+            protected = outside / "protected.py"
+            protected.write_text("secret = 1\n", encoding="utf-8")
+            (workspace.path / "src" / "escape").symlink_to(outside, target_is_directory=True)
+            patch_text = """diff --git a/src/escape/protected.py b/src/escape/protected.py
+--- a/src/escape/protected.py
++++ b/src/escape/protected.py
+@@ -1 +1 @@
+-secret = 1
++secret = 2
+"""
+            with self.assertRaisesRegex(WorkspaceError, "existing symlink"):
+                manager.apply_patch(workspace, patch_text, ("src/",))
+            self.assertEqual(protected.read_text(encoding="utf-8"), "secret = 1\n")
+            self.assertEqual(manager.changed_paths(workspace), ())
+
     def test_workspace_patch_failure_rolls_back_every_changed_file(self):
         import subprocess
 

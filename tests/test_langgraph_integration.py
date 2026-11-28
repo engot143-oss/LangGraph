@@ -779,7 +779,11 @@ class LangGraphIntegrationTests(unittest.TestCase):
         harness.reopen_runtime()
         checkpoint = harness.graph.get_state(harness.config)
         self.assertEqual(checkpoint.values["repair_attempts"], 1)
+        resumed = harness.graph.invoke(None, harness.config)
+        self.assertEqual(resumed["task_state"], "Blocked")
+        self.assertEqual(resumed["repair_attempts"], 1)
         self.assertEqual(len(harness.backend.calls), calls_before_reopen)
+        self.assertEqual(harness.sandbox.calls, 2)
 
 
 if __name__ == "__main__":
