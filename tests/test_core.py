@@ -324,7 +324,7 @@ class CoreTests(unittest.TestCase):
             subprocess.run(["git", "init", str(source)], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
             subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
-            (source / "src" / "hello.py").write_text("def value():\\n    return 1\\n", encoding="utf-8")
+            (source / "src" / "hello.py").write_text("def value():\n    return 1\n", encoding="utf-8")
             tracked_bytecode = source / "src" / "__pycache__" / "tracked.pyc"
             tracked_bytecode.write_bytes(b"compiled-original")
             subprocess.run(["git", "-C", str(source), "add", "src"], check=True)
@@ -332,7 +332,7 @@ class CoreTests(unittest.TestCase):
             manager = WorkspaceManager(root / "workspaces")
             workspace = manager.create(source, "task-bytecode")
             source_file = workspace.path / "src" / "hello.py"
-            source_file.write_text("def value():\\n    return 2\\n", encoding="utf-8")
+            source_file.write_text("def value():\n    return 2\n", encoding="utf-8")
             (workspace.path / "src" / "__pycache__" / "tracked.pyc").write_bytes(b"compiled-changed")
             (workspace.path / "src" / "__pycache__" / "new.pyc").write_bytes(b"compiled-new")
 
