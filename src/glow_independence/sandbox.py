@@ -68,7 +68,9 @@ class BubblewrapSandbox:
         def apply() -> None:
             resource.setrlimit(resource.RLIMIT_CPU, (limits.cpu_seconds, limits.cpu_seconds))
             resource.setrlimit(resource.RLIMIT_AS, (limits.memory_bytes, limits.memory_bytes))
-            resource.setrlimit(resource.RLIMIT_FSIZE, (limits.output_bytes, limits.output_bytes))
+            # Keep one extra byte so the collector can detect and report truncation.
+            file_limit = limits.output_bytes + 1
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
             resource.setrlimit(resource.RLIMIT_NPROC, (limits.process_count, limits.process_count))
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         return apply

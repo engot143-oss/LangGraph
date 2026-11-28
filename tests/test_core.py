@@ -20,7 +20,7 @@ from glow_independence.memory import OneWayMemoryAgent
 from glow_independence.models import AcceptanceStatus, AttemptStatus, TaskSpec, TaskStatus, WorkerRole, WorkerStatus
 from glow_independence.policy import VerifiedAuthorization
 from glow_independence.registry import RegistryError, StaleUpdate, TaskRegistry
-from glow_independence.sandbox import BubblewrapSandbox, CommandResult, SandboxUnavailable
+from glow_independence.sandbox import BubblewrapSandbox, CommandResult, SandboxLimits, SandboxUnavailable
 from glow_independence.workers import SkillCatalog, WorkerFactory
 from glow_independence.workspace import WorkspaceError, WorkspaceManager
 
@@ -536,6 +536,24 @@ manager.apply_patch(workspace, patch_path.read_text(encoding="utf-8"), ("src/",)
         triples = [args[index:index + 3] for index in range(len(args) - 2)]
         self.assertIn(["--setenv", "PYTHONDONTWRITEBYTECODE", "1"], triples)
         self.assertIn(["--setenv", "PYTHONPYCACHEPREFIX", "/tmp/pycache"], triples)
+
+    def test_sandbox_file_limit_reserves_truncation_sentinel_byte(self):
+        import subprocess
+        import sys
+
+        limits = SandboxLimits(output_bytes=17)
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import resource; print(resource.getrlimit(resource.RLIMIT_FSIZE)[0])",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            preexec_fn=BubblewrapSandbox._limits(limits),
+        )
+        self.assertEqual(completed.stdout.strip(), "18")
 
     def test_sandbox_fails_closed_when_backend_is_absent(self):
         sandbox = BubblewrapSandbox(executable="glow-no-such-sandbox-binary")
