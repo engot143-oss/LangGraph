@@ -2,11 +2,11 @@
 
 ## Prototype evidence — PR #1
 
-The approved prototype work is on branch `codex/p0-langgraph-runtime-ci` and remains in an open draft pull request. The reviewed code revision is `9a6a863a6d5e8c0391933f4b739c5a4639e1e467`; it is committed to the branch with no uncommitted workspace state.
+The approved prototype work is on branch `codex/p0-langgraph-runtime-ci` and remains in an open draft pull request. The latest code/test revision verified by CI is `73f6ed6f571d179ee94d22065deb882ae20591f4`.
 
-- GitHub Actions run [46133294259](https://github.com/engot143-oss/LangGraph/actions/runs/46133294259): **PASS** on PR merge commit `ea971f27dfca0de849b803fb988647f3568ced61`, containing PR head `0f79f626d41a17247f97f4acd6df9aedb6607a85` and base `ba167a6a2fd61cd28ced15c8624e0e43ae5841cb`.
+- GitHub Actions run [46134765589](https://github.com/engot143-oss/LangGraph/actions/runs/46134765589): **PASS** on PR merge commit `bc57035`, containing code/test head `73f6ed6f571d179ee94d22065deb882ae20591f4` and base `ba167a6a2fd61cd28ced15c8624e0e43ae5841cb`.
 - Named CI checks: pinned dependency installation, `python -m compileall -q src tests`, and `python -m unittest discover -s tests -v`.
-- Test result: **43 passed, 0 skipped**.
+- Test result: **45 passed, 0 skipped**.
 - CI runs on GitHub's Linux runner with pinned LangGraph and SQLite checkpoint dependencies. Tests use synthetic repositories and deterministic workers; no external model/provider is called.
 
 ## Capability evidence
@@ -27,11 +27,11 @@ The approved prototype work is on branch `codex/p0-langgraph-runtime-ci` and rem
 
 ## Review gates
 
-The evidence supports review of the **defined synthetic prototype scope**, subject to the remaining recovery limits above. It does not establish production readiness. The pull request remains draft and unmerged.
+The evidence supports review of the **defined synthetic prototype scope**, with power-loss behavior and host-specific isolation still unverified. It does not establish production readiness. The pull request remains draft and unmerged.
 
 Remaining high-value checks:
 
-1. Exercise actual OS-level process termination during Git patch application; the deterministic interruption test covers recovery logic but is not a real SIGKILL/power-loss test.
+1. Test recovery from machine power loss if that stronger durability claim is required.
 2. Exercise Bubblewrap in an appropriate Linux environment.
 3. Keep Windows isolation and production integrations unverified until tested in their intended environments.
 
