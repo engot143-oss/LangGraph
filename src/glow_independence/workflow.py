@@ -274,8 +274,6 @@ def create_graph(
             if result.patch is None:
                 raise GraphBuildError("builder returned no patch")
             builder_patch_paths = validate_patch_paths(result.patch, task.allowed_paths)
-            workspace = workspace_manager.resolve(state["workspace_id"], task.repository_path, state["base_revision"], task.task_id)
-            applied_paths = workspace_manager.apply_patch(workspace, result.patch, task.allowed_paths)
             if not task.test_first_exception_reason:
                 if not state.get("red_test"):
                     raise GraphBuildError("builder cannot run without expected red-test evidence")
@@ -283,6 +281,8 @@ def create_graph(
                     candidate = Path(path)
                     if any(candidate == Path(test_path) or Path(test_path) in candidate.parents for test_path in task.test_paths):
                         raise GraphBuildError(f"builder patch overlaps test-author scope: {path}")
+            workspace = workspace_manager.resolve(state["workspace_id"], task.repository_path, state["base_revision"], task.task_id)
+            applied_paths = workspace_manager.apply_patch(workspace, result.patch, task.allowed_paths)
             checks: list[dict[str, Any]] = []
             commands = ((task.test_first_command,) if not task.test_first_exception_reason else ()) + task.validation_commands
             for command in commands:
