@@ -157,6 +157,8 @@ class TaskRegistry:
         row = self.conn.execute("SELECT state FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
         if row is None:
             raise RegistryError(f"unknown attempt: {attempt_id}")
+        if row["state"] == new_state.value:
+            return
         if new_state.value not in ATTEMPT_TRANSITIONS[row["state"]]:
             raise RegistryError(f"invalid attempt transition {row['state']} -> {new_state.value}")
         with self.conn:
