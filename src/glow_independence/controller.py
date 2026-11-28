@@ -30,7 +30,7 @@ class Limits:
 class Controller:
     """Deterministic guardrails. Model output never changes these policies."""
 
-    INTERNAL_ROLES = frozenset({WorkerRole.INVESTIGATOR, WorkerRole.BUILDER})
+    INTERNAL_ROLES = frozenset({WorkerRole.INVESTIGATOR, WorkerRole.TEST_AUTHOR, WorkerRole.BUILDER})
     EXTERNAL_ROLES = frozenset({"bumbleb", "agent7", "glow", "memory-agent"})
 
     def __init__(self, limits: Limits | None = None) -> None:
