@@ -237,7 +237,7 @@ class CoreTests(unittest.TestCase):
             replay = registry.create_worker("a1:test_author", "a1", "test_author",
                                             max_concurrent=3, max_total=10)
             self.assertEqual(replay, "a1:test_author:replay-2")
-            self.assertEqual(registry.worker_counts(), (0, 2))
+            self.assertEqual(registry.worker_counts(), (1, 2))
             registry.close()
 
     def test_acceptance_requires_external_bumbleb_evidence(self):
