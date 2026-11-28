@@ -16,6 +16,7 @@ from glow_independence.controller import CapabilityError, Controller, Limits, ta
 from glow_independence.models import TaskSpec, WorkerRole
 from glow_independence.policy import DenyAllPolicyGate, VerifiedAuthorization
 from glow_independence.sandbox import CommandResult
+from glow_independence.workspace import WorkspaceManager
 from glow_independence.workers import WorkerFactory
 
 HAS_LANGGRAPH = (
@@ -159,11 +160,13 @@ class _Harness:
         subprocess.run(["git", "-C", str(self.repo), "add", "src/sample.py"], check=True)
         subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "synthetic baseline"], check=True, capture_output=True)
 
+        source_identity = WorkspaceManager.source_identity(self.repo)
         base = TaskSpec(
             task_id="integration-001",
             objective="Correct a synthetic function result",
             bug_report="value() returns 1 but should return 2",
             repository_path=self.repo,
+            source_identity=source_identity,
             acceptance_criteria=("The fixed validation command succeeds",),
             allowed_paths=("src/",),
             validation_commands=(("/usr/bin/true",),),
@@ -177,6 +180,7 @@ class _Harness:
                 "objective": self.task.objective,
                 "bug_report": self.task.bug_report,
                 "repository_path": str(self.task.repository_path),
+                "source_identity": self.task.source_identity,
                 "acceptance_criteria": list(self.task.acceptance_criteria),
                 "allowed_paths": list(self.task.allowed_paths),
                 "validation_commands": [list(command) for command in self.task.validation_commands],
@@ -318,6 +322,24 @@ class LangGraphIntegrationTests(unittest.TestCase):
                 workspace_manager=harness.workspace_manager,
                 sandbox=harness.sandbox,
             )
+
+    def test_changed_source_identity_blocks_before_authorization_side_effects(self):
+        from glow_independence.workflow import GraphBuildError
+
+        harness = self.make_harness()
+        source = harness.repo / "src" / "sample.py"
+        source.write_text("def value():\\n    return 99\\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(harness.repo), "add", "src/sample.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(harness.repo), "commit", "-m", "changed source after approval"],
+            check=True, capture_output=True,
+        )
+
+        with self.assertRaisesRegex(GraphBuildError, "source identity changed"):
+            harness.graph.invoke(harness.task_state, harness.config)
+
+        self.assertEqual(harness.backend.calls, [])
+        self.assertEqual(list(harness.workspace_root.iterdir()), [])
 
     def test_default_deny_stops_before_workspace_or_worker_side_effects(self):
         harness = self.make_harness(deny=True)
