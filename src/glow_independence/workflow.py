@@ -225,7 +225,7 @@ def create_graph(
         )
         registry.transition_worker(worker_id, WorkerStatus.APPROVED)
         registry.transition_worker(worker_id, WorkerStatus.RUNNING)
-        operation_id = f"{state['attempt_id']}:{role.value}:model-call"
+        operation_id = f"{worker_id}:model-call"
         registry.begin_operation(operation_id, task.task_id, "worker-model-call")
         try:
             result = execute_worker(worker_backend, worker_id=worker_id, role=role, task=task, skill=skill,
@@ -257,7 +257,7 @@ def create_graph(
         )
         registry.transition_worker(worker_id, WorkerStatus.APPROVED)
         registry.transition_worker(worker_id, WorkerStatus.RUNNING)
-        operation_id = f"{state['attempt_id']}:{role.value}:model-call"
+        operation_id = f"{worker_id}:model-call"
         registry.begin_operation(operation_id, task.task_id, "worker-model-call")
         try:
             result = execute_worker(worker_backend, worker_id=worker_id, role=role, task=task, skill=skill,
@@ -327,7 +327,7 @@ def create_graph(
         )
         registry.transition_worker(worker_id, WorkerStatus.APPROVED)
         registry.transition_worker(worker_id, WorkerStatus.RUNNING)
-        operation_id = f"{state['attempt_id']}:{role.value}:model-call"
+        operation_id = f"{worker_id}:model-call"
         registry.begin_operation(operation_id, task.task_id, "worker-model-call")
         try:
             result = execute_worker(worker_backend, worker_id=worker_id, role=role, task=task, skill=skill,
