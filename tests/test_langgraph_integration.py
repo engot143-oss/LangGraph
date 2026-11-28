@@ -542,7 +542,7 @@ class LangGraphIntegrationTests(unittest.TestCase):
                 })
 
     def test_resume_after_builder_patch_and_interrupted_verification(self):
-        harness = self.make_harness(exit_codes=(0,))
+        harness = self.make_harness(patches=(PATCH_ONE, PATCH_ONE), exit_codes=(0,))
         original_run = harness.sandbox.run
 
         def interrupt_verification(*args, **kwargs):
