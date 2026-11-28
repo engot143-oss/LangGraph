@@ -82,6 +82,7 @@ class TaskLeaseTests(unittest.TestCase):
                 scope_digest=self.digest,
                 capabilities={"run_tests"},
                 expires_at=self.now + timedelta(minutes=30),
+                max_tool_calls=1,
             )
 
     def test_issue_rejects_mismatched_task_or_policy_scope(self) -> None:
@@ -91,6 +92,7 @@ class TaskLeaseTests(unittest.TestCase):
                 scope_digest="b" * 64,
                 capabilities={"read_repo"},
                 expires_at=self.now + timedelta(minutes=30),
+                max_tool_calls=1,
             )
 
     def test_issue_rejects_expired_or_excessive_policy_values(self) -> None:
@@ -108,6 +110,7 @@ class TaskLeaseTests(unittest.TestCase):
                 scope_digest=self.digest,
                 capabilities={"read_repo", "run_tests"},
                 expires_at=self.now + timedelta(minutes=30),
+                max_tool_calls=2,
             )
 
     def test_operation_binding_and_dispatch_claim_are_one_time(self) -> None:
