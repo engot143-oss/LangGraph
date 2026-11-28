@@ -234,6 +234,29 @@ class LangGraphIntegrationTests(unittest.TestCase):
             0,
         )
 
+    def test_preflight_retry_reuses_workspace_created_before_checkpoint(self):
+        harness = self.make_harness()
+        original_collect = harness.workspace_manager.collect_context
+        calls = 0
+
+        def fail_once(workspace, allowed_paths, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("simulated interruption after workspace creation")
+            return original_collect(workspace, allowed_paths, **kwargs)
+
+        harness.workspace_manager.collect_context = fail_once
+        with self.assertRaisesRegex(RuntimeError, "after workspace creation"):
+            harness.graph.invoke(harness.task_state, harness.config)
+
+        self.assertEqual(len(list(harness.workspace_root.iterdir())), 1)
+        recovered = harness.graph.invoke(None, harness.config)
+
+        self.assertEqual(len(list(harness.workspace_root.iterdir())), 1)
+        self.assertEqual(len(recovered.get("__interrupt__", ())), 1)
+        self.assertEqual(len(harness.backend.calls), 2)
+
     def test_checkpoint_survives_reopen_and_matching_review_completes_once(self):
         harness = self.make_harness()
         interrupted = harness.graph.invoke(harness.task_state, harness.config)
