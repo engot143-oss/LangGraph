@@ -350,7 +350,7 @@ class LangGraphIntegrationTests(unittest.TestCase):
 
         def commit_after_preflight_identity_check():
             source = harness.repo / "src" / "sample.py"
-            source.write_text("def value():\\n    return 7\\n", encoding="utf-8")
+            source.write_text("def value():\n    return 7\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(harness.repo), "add", "src/sample.py"], check=True)
             subprocess.run(
                 ["git", "-C", str(harness.repo), "commit", "-m", "race source update"],
