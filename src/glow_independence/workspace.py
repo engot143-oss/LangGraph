@@ -104,6 +104,9 @@ class WorkspaceManager:
         # Include newly-created files in a cumulative patch without staging user changes.
         untracked = self._git(["ls-files", "--others", "--exclude-standard"], cwd=workspace.path).splitlines()
         for relative in untracked:
+            # Python test execution may create bytecode caches; they are not source artifacts.
+            if Path(relative).suffix in {".pyc", ".pyo"}:
+                continue
             path = (workspace.path / relative).resolve(strict=True)
             if workspace.path not in path.parents:
                 raise WorkspaceError("untracked artifact escaped workspace")
