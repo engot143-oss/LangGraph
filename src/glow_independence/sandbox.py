@@ -94,7 +94,7 @@ class BubblewrapSandbox:
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
             "--bind", str(root), "/work", "--chdir", "/work" + str(target_cwd.relative_to(root)).replace("\\", "/"),
             "--clearenv", "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
-            "--setenv", "HOME", "/tmp", "--", *argv,
+            "--setenv", "HOME", "/tmp", "--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--", *argv,
         ])
         env = {"PATH": "/usr/bin:/bin"}
         with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
