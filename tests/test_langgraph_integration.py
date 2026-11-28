@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import os
 import sqlite3
 import subprocess
@@ -61,6 +62,10 @@ TEST_EDIT_PATCH = """diff --git a/tests/test_sample.py b/tests/test_sample.py
 -    def test_value_is_corrected(self): self.assertEqual(value(), 2)  # RED_EXPECTED
 +    def test_value_is_corrected(self): self.assertEqual(value(), 2)  # modified by builder
 """
+MIXED_ALLOWED_FIRST = PATCH_ONE + TEST_EDIT_PATCH
+MIXED_FORBIDDEN_FIRST = TEST_EDIT_PATCH + PATCH_ONE
+TEST_AUTHOR_MIXED_ALLOWED_FIRST = TEST_PATCH + PATCH_ONE
+TEST_AUTHOR_MIXED_FORBIDDEN_FIRST = PATCH_ONE + TEST_PATCH
 
 
 class _AllowExactScope:
@@ -140,6 +145,7 @@ class _Harness:
         max_repairs: int = 2,
         deny: bool = False,
         execute_controlled_commands: bool = False,
+        test_patch: str = TEST_PATCH,
     ) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -187,7 +193,7 @@ class _Harness:
             },
             "repair_attempts": 0,
         }
-        self.backend = _FakeBackend(patches)
+        self.backend = _FakeBackend(patches, test_patch=test_patch)
         self.sandbox = _ControlledCommandSandbox() if execute_controlled_commands else _FakeSandbox(exit_codes)
         self.controller = Controller(Limits(max_repairs=max_repairs))
         self.deny = deny
@@ -232,6 +238,45 @@ class _Harness:
             self.close_runtime()
         finally:
             self.temp.cleanup()
+
+
+def configure_tdd_task(harness, *, expected_marker="RED_EXPECTED"):
+    tdd_task = replace(
+        harness.task,
+        allowed_paths=("src/", "tests/"),
+        test_paths=("tests/",),
+        test_first_command=("/usr/bin/python3", "-m", "unittest", "discover", "-s", "tests"),
+        expected_red_marker=expected_marker,
+        test_first_exception_reason=None,
+        approved=False,
+        approved_action_digest=None,
+    )
+    digest = task_scope_digest(tdd_task)
+    harness.task = replace(tdd_task, approved=True, approved_action_digest=digest)
+    harness.task_state["task"].update({
+        "allowed_paths": list(harness.task.allowed_paths),
+        "test_paths": list(harness.task.test_paths),
+        "test_first_command": list(harness.task.test_first_command),
+        "expected_red_marker": harness.task.expected_red_marker,
+        "test_first_exception_reason": None,
+        "approved_action_digest": digest,
+    })
+
+
+def workspace_snapshot(root: Path) -> dict[str, str]:
+    snapshot = {}
+    for path in sorted(root.rglob("*")):
+        if ".git" in path.relative_to(root).parts:
+            continue
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            payload = b"SYMLINK:" + os.readlink(path).encode("utf-8")
+        elif path.is_file():
+            payload = path.read_bytes()
+        else:
+            continue
+        snapshot[relative] = hashlib.sha256(payload).hexdigest()
+    return snapshot
 
 
 @unittest.skipUnless(HAS_LANGGRAPH, "Install the pinned project dependencies to run LangGraph integration tests")
