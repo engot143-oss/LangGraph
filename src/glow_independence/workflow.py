@@ -330,6 +330,8 @@ def create_graph(
                                              "red_test_evidence": state.get("red_test"),
                                              "repository_context": state.get("repository_context", {}),
                                              "base_revision": state.get("base_revision"),
+                                             "source_identity": task.source_identity,
+                                             "scope_digest": task_scope_digest(task),
                                              "acceptance_criteria": list(task.acceptance_criteria)},
                                     attempt_id=state["attempt_id"])
         except Exception as exc:
@@ -398,13 +400,24 @@ def create_graph(
         }
         response = interrupt(packet)
         review = ExternalReview(**response)
-        review.validate(expected_task=packet["task_id"], expected_attempt=packet["attempt_id"], expected_digest=packet["patch_digest"])
+        review.validate(
+            expected_task=packet["task_id"],
+            expected_attempt=packet["attempt_id"],
+            expected_digest=packet["patch_digest"],
+            expected_source_identity=packet["source_identity"],
+            expected_scope_digest=packet["scope_digest"],
+        )
         status = {"accepted": AcceptanceStatus.ACCEPTED,
                   "repair_required": AcceptanceStatus.REPAIR_REQUIRED,
                   "rejected": AcceptanceStatus.REJECTED}[review.decision]
         acceptance_id = f"{review.task_id}:{review.attempt_id}:{review.patch_digest}:{review.decision}"
         registry.record_acceptance(acceptance_id, review.task_id, review.attempt_id, review.patch_digest,
-                                   status, review.reviewer, list(review.evidence))
+                                   status, review.reviewer, [
+                                       *review.evidence,
+                                       {"source_identity": packet["source_identity"],
+                                        "scope_digest": packet["scope_digest"],
+                                        "base_revision": packet["base_revision"]},
+                                   ])
         return {"review": response, "outcome": review.decision,
                 "events": [{"event_id": f"{acceptance_id}:review", "kind": "external_review_recorded", "reviewer": "BumbleB", "decision": review.decision}]}
 
