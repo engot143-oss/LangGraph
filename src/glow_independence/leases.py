@@ -484,6 +484,51 @@ class LeaseAuthority:
                 self.conn.rollback()
             raise
 
+    def _revoke_tree_in_transaction(
+        self,
+        lease_id: str,
+        now: datetime,
+        reason: str,
+        *,
+        root_state: str = "REVOKED",
+    ) -> int:
+        rows = self.conn.execute(
+            "WITH RECURSIVE lease_tree(lease_id) AS ("
+            "SELECT lease_id FROM task_leases WHERE lease_id=? "
+            "UNION SELECT child.lease_id FROM task_leases child "
+            "JOIN lease_tree parent ON child.parent_lease_id=parent.lease_id) "
+            "SELECT lease_id FROM lease_tree",
+            (lease_id,),
+        ).fetchall()
+        ids = [row["lease_id"] for row in rows]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        active_count = int(self.conn.execute(
+            f"SELECT COUNT(*) FROM task_leases WHERE lease_id IN ({placeholders}) AND state='ACTIVE'",
+            ids,
+        ).fetchone()[0])
+        self.conn.execute(
+            f"UPDATE task_leases SET state='REVOKED' WHERE lease_id IN ({placeholders}) AND state='ACTIVE'",
+            ids,
+        )
+        if root_state == "EXPIRED":
+            self.conn.execute(
+                "UPDATE task_leases SET state='EXPIRED' WHERE lease_id=? AND state='REVOKED'",
+                (lease_id,),
+            )
+        self.conn.execute(
+            f"UPDATE lease_operations SET state='CANCELLED',updated_at=? "
+            f"WHERE lease_id IN ({placeholders}) AND state='RESERVED'",
+            [now.isoformat(), *ids],
+        )
+        self.conn.execute(
+            f"UPDATE lease_operations SET state='UNKNOWN',interruption_reason=?,updated_at=? "
+            f"WHERE lease_id IN ({placeholders}) AND state='DISPATCHING'",
+            [reason, now.isoformat(), *ids],
+        )
+        return active_count
+
     def claim_dispatch(self, lease_id: str, operation_id: str) -> bool:
         """Claim a local dispatch slot once after rechecking lease, policy, and task.
 
@@ -515,20 +560,22 @@ class LeaseAuthority:
             )
             task_valid = self._task_matches_lease(lease, dispatchable=True)
             if lease["state"] != "ACTIVE" or lease_expiry <= now or not policy_valid or not task_valid:
-                self.conn.execute(
-                    "UPDATE lease_operations SET state='CANCELLED',updated_at=? "
-                    "WHERE operation_id=? AND state='RESERVED'",
-                    (now.isoformat(), operation_id),
-                )
-                if lease["state"] == "ACTIVE" and (lease_expiry <= now or not policy_valid):
-                    self.conn.execute(
-                        "UPDATE task_leases SET state=? WHERE lease_id=? AND state='ACTIVE'",
-                        ("EXPIRED" if lease_expiry <= now else "REVOKED", lease_id),
+                if lease["state"] == "ACTIVE":
+                    if lease_expiry <= now:
+                        reason = "lease tree expired before dispatch"
+                        root_state = "EXPIRED"
+                    elif not policy_valid:
+                        reason = "policy envelope changed before dispatch"
+                        root_state = "REVOKED"
+                    else:
+                        reason = "task left an authorized state before dispatch"
+                        root_state = "REVOKED"
+                    self._revoke_tree_in_transaction(
+                        lease_id, now, reason, root_state=root_state
                     )
-                    self.conn.execute(
-                        "UPDATE lease_operations SET state='CANCELLED',updated_at=? "
-                        "WHERE lease_id=? AND state='RESERVED'",
-                        (now.isoformat(), lease_id),
+                else:
+                    self._revoke_tree_in_transaction(
+                        lease_id, now, "ancestor lease already revoked"
                     )
                 self.conn.commit()
                 return False
@@ -583,39 +630,11 @@ class LeaseAuthority:
             ).fetchone()
             if exists is None:
                 raise LeaseDenied("unknown lease")
-            tree = self.conn.execute(
-                "WITH RECURSIVE lease_tree(lease_id) AS ("
-                "SELECT lease_id FROM task_leases WHERE lease_id=? "
-                "UNION ALL SELECT child.lease_id FROM task_leases child "
-                "JOIN lease_tree parent ON child.parent_lease_id=parent.lease_id) "
-                "SELECT lease_id FROM lease_tree",
-                (lease_id,),
-            ).fetchall()
-            ids = [row["lease_id"] for row in tree]
-            placeholders = ",".join("?" for _ in ids)
-            active = self.conn.execute(
-                f"SELECT COUNT(*) FROM task_leases WHERE lease_id IN ({placeholders}) AND state='ACTIVE'",
-                ids,
-            ).fetchone()[0]
-            if not active:
-                self.conn.commit()
-                return False
-            self.conn.execute(
-                f"UPDATE task_leases SET state='REVOKED' WHERE lease_id IN ({placeholders}) AND state='ACTIVE'",
-                ids,
-            )
-            self.conn.execute(
-                f"UPDATE lease_operations SET state='CANCELLED',updated_at=? "
-                f"WHERE lease_id IN ({placeholders}) AND state='RESERVED'",
-                [now.isoformat(), *ids],
-            )
-            self.conn.execute(
-                f"UPDATE lease_operations SET state='UNKNOWN',interruption_reason=?,updated_at=? "
-                f"WHERE lease_id IN ({placeholders}) AND state='DISPATCHING'",
-                ["lease tree revoked while operation was dispatching", now.isoformat(), *ids],
+            count = self._revoke_tree_in_transaction(
+                lease_id, now, "lease tree revoked while operation was dispatching"
             )
             self.conn.commit()
-            return True
+            return count > 0
         except Exception:
             if self.conn.in_transaction:
                 self.conn.rollback()
