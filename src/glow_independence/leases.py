@@ -60,6 +60,8 @@ def _aware_utc(value: datetime, label: str) -> datetime:
 
 
 class LeaseAuthority:
+    SUPPORTED_CAPABILITIES = frozenset({"read_repo"})
+
     """Local lease enforcement backed by the TaskRegistry SQLite database.
 
     No graph, tool, model, or external dispatch integration is performed here.
@@ -215,6 +217,8 @@ class LeaseAuthority:
             raise LeaseDenied("lease capabilities must be a nonempty set of names")
         if not requested.issubset(envelope.allowed_capabilities):
             raise LeaseDenied("requested capability exceeds the policy envelope")
+        if not requested.issubset(self.SUPPORTED_CAPABILITIES):
+            raise LeaseDenied("capability has no enforced action binding in this slice")
         envelope_expiry = _aware_utc(envelope.expires_at, "policy expiry")
         if requested_expiry <= now or requested_expiry > envelope_expiry:
             raise LeaseDenied("lease expiry exceeds its valid policy window")
@@ -302,7 +306,12 @@ class LeaseAuthority:
             raise
 
     def claim_dispatch(self, lease_id: str, operation_id: str) -> bool:
-        """Atomically transition a live RESERVED operation to DISPATCHING once."""
+        """Claim a local dispatch slot once after rechecking lease, policy, and task.
+
+        This durable claim is not an external-action authorization guarantee:
+        a future dispatcher must enforce the same policy at its action boundary.
+        No external dispatcher is wired into this slice.
+        """
         now = self._now()
         envelope = self._current_envelope(
             (self.conn.execute("SELECT task_id FROM task_leases WHERE lease_id=?", (lease_id,)).fetchone() or {"task_id": ""})["task_id"]
