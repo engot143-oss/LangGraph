@@ -188,7 +188,17 @@ class WorkspaceManager:
         patch_file = Path(patch_temp)
         try:
             patch_file.write_text(patch, encoding="utf-8")
-            self._git(["apply", "--check", str(patch_file)], cwd=workspace.path)
+            try:
+                self._git(["apply", "--check", str(patch_file)], cwd=workspace.path)
+            except WorkspaceError as apply_check_error:
+                try:
+                    self._git(["apply", "--reverse", "--check", str(patch_file)], cwd=workspace.path)
+                except WorkspaceError:
+                    raise apply_check_error
+                observed = set(self.changed_paths(workspace))
+                if not patch_paths.issubset(observed):
+                    raise apply_check_error
+                return tuple(sorted(observed))
             self._git(["apply", str(patch_file)], cwd=workspace.path)
             observed = set(self.changed_paths(workspace))
             if observed != before | patch_paths:
