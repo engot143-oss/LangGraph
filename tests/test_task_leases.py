@@ -106,9 +106,9 @@ class TaskLeaseTests(unittest.TestCase):
         self.assertTrue(first.created)
         self.assertFalse(replay.created)
         with self.assertRaises(LeaseDenied):
-            self._reserve(lease.lease_id, target="src/../outside.py")
+            self._reserve(lease.lease_id, operation_id="op-traversal", target="src/../outside.py")
         with self.assertRaises(LeaseDenied):
-            self._reserve(lease.lease_id, target="other/file.py")
+            self._reserve(lease.lease_id, operation_id="op-outside", target="other/file.py")
         self.assertTrue(self.authority.claim_dispatch(lease.lease_id, "op-1"))
         self.assertFalse(self.authority.claim_dispatch(lease.lease_id, "op-1"))
 
