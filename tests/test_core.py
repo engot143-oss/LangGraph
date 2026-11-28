@@ -314,6 +314,35 @@ class CoreTests(unittest.TestCase):
             self.assertEqual((workspace.path / "src" / "hello.py").read_bytes(), original_bytes)
             self.assertEqual(manager.changed_paths(workspace), before_paths)
 
+    def test_bytecode_is_excluded_without_hiding_source_changes(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            (source / "src" / "__pycache__").mkdir(parents=True)
+            subprocess.run(["git", "init", str(source)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
+            (source / "src" / "hello.py").write_text("def value():\\n    return 1\\n", encoding="utf-8")
+            tracked_bytecode = source / "src" / "__pycache__" / "tracked.pyc"
+            tracked_bytecode.write_bytes(b"compiled-original")
+            subprocess.run(["git", "-C", str(source), "add", "src"], check=True)
+            subprocess.run(["git", "-C", str(source), "commit", "-m", "base with bytecode"], check=True, capture_output=True)
+            manager = WorkspaceManager(root / "workspaces")
+            workspace = manager.create(source, "task-bytecode")
+            source_file = workspace.path / "src" / "hello.py"
+            source_file.write_text("def value():\\n    return 2\\n", encoding="utf-8")
+            (workspace.path / "src" / "__pycache__" / "tracked.pyc").write_bytes(b"compiled-changed")
+            (workspace.path / "src" / "__pycache__" / "new.pyc").write_bytes(b"compiled-new")
+
+            self.assertEqual(manager.changed_paths(workspace), ("src/hello.py",))
+            patch = manager.cumulative_patch(workspace)
+            self.assertIn("src/hello.py", patch)
+            self.assertNotIn("tracked.pyc", patch)
+            self.assertNotIn("new.pyc", patch)
+            self.assertIn("return 2", patch)
+
     def test_sandbox_disables_python_bytecode_for_fresh_test_reruns(self):
         sandbox = BubblewrapSandbox(executable="/usr/bin/true")
         sandbox.probe = lambda: (True, "synthetic probe")
