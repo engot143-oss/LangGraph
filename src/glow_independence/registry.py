@@ -172,16 +172,30 @@ class TaskRegistry:
         total = self.conn.execute("SELECT COUNT(*) FROM workers").fetchone()[0]
         return int(active), int(total)
 
-    def create_worker(self, worker_id: str, attempt_id: str, role: str, *, max_concurrent: int, max_total: int) -> None:
+    def create_worker(self, worker_id: str, attempt_id: str, role: str, *, max_concurrent: int, max_total: int) -> str:
         # Reserve under an immediate transaction so concurrent graph runs cannot oversubscribe.
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            existing = self.conn.execute("SELECT attempt_id,role FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+            existing = self.conn.execute(
+                "SELECT attempt_id,role FROM workers WHERE worker_id=?", (worker_id,)
+            ).fetchone()
             if existing is not None:
-                if existing["attempt_id"] == attempt_id and existing["role"] == role:
-                    self.conn.rollback()
-                    raise RegistryError("worker id was already allocated; reconcile before replay")
-                raise RegistryError("worker id conflicts with another allocation")
+                if existing["attempt_id"] != attempt_id or existing["role"] != role:
+                    raise RegistryError("worker id conflicts with another allocation")
+                previous = self.conn.execute(
+                    "SELECT worker_id FROM workers WHERE attempt_id=? AND role=?",
+                    (attempt_id, role),
+                ).fetchall()
+                suffixes = [1]
+                prefix = worker_id + ":replay-"
+                for row in previous:
+                    candidate = row["worker_id"]
+                    if candidate.startswith(prefix):
+                        try:
+                            suffixes.append(int(candidate[len(prefix):]))
+                        except ValueError:
+                            continue
+                worker_id = f"{worker_id}:replay-{max(suffixes) + 1}"
             active, total = self.worker_counts()
             if active >= max_concurrent or total >= max_total:
                 raise RegistryError("worker allocation limit reached")
@@ -191,6 +205,7 @@ class TaskRegistry:
                 (worker_id, attempt_id, role, WorkerStatus.PROPOSED.value, now, now),
             )
             self.conn.commit()
+            return worker_id
         except Exception:
             if self.conn.in_transaction:
                 self.conn.rollback()
