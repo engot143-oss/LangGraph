@@ -136,6 +136,8 @@ def validate_patch_paths(patch: str, allowed_paths: Iterable[str]) -> tuple[str,
         path = PurePosixPath(raw_path)
         if path.is_absolute() or not path.parts or any(part in {"..", "."} for part in path.parts):
             raise CapabilityError(f"patch contains unsafe path: {raw_path}")
+        if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
+            raise CapabilityError("generated Python bytecode paths are not patchable")
         normalized = path.as_posix()
         touched.add(normalized)
         if allowed and not any(path == base or base in path.parents for base in allowed):
