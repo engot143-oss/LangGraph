@@ -218,9 +218,11 @@ def create_graph(
         active, total = registry.worker_counts()
         worker_id, role, skill = workers.create(WorkerRole.INVESTIGATOR, active=active, total_allocated=total,
                                                 depth=task.depth, worker_id=f"{state['attempt_id']}:investigator")
-        registry.create_worker(worker_id, state["attempt_id"], role.value,
-                               max_concurrent=controller.limits.max_concurrent_workers,
-                               max_total=controller.limits.max_worker_instances)
+        worker_id = registry.create_worker(
+            worker_id, state["attempt_id"], role.value,
+            max_concurrent=controller.limits.max_concurrent_workers,
+            max_total=controller.limits.max_worker_instances,
+        )
         registry.transition_worker(worker_id, WorkerStatus.APPROVED)
         registry.transition_worker(worker_id, WorkerStatus.RUNNING)
         operation_id = f"{state['attempt_id']}:{role.value}:model-call"
@@ -248,9 +250,11 @@ def create_graph(
         active, total = registry.worker_counts()
         worker_id, role, skill = workers.create(WorkerRole.TEST_AUTHOR, active=active, total_allocated=total,
                                                 depth=task.depth, worker_id=f"{state['attempt_id']}:test-author")
-        registry.create_worker(worker_id, state["attempt_id"], role.value,
-                               max_concurrent=controller.limits.max_concurrent_workers,
-                               max_total=controller.limits.max_worker_instances)
+        worker_id = registry.create_worker(
+            worker_id, state["attempt_id"], role.value,
+            max_concurrent=controller.limits.max_concurrent_workers,
+            max_total=controller.limits.max_worker_instances,
+        )
         registry.transition_worker(worker_id, WorkerStatus.APPROVED)
         registry.transition_worker(worker_id, WorkerStatus.RUNNING)
         operation_id = f"{state['attempt_id']}:{role.value}:model-call"
@@ -316,9 +320,11 @@ def create_graph(
         active, total = registry.worker_counts()
         worker_id, role, skill = workers.create(WorkerRole.BUILDER, active=active, total_allocated=total,
                                                 depth=task.depth, worker_id=f"{state['attempt_id']}:builder")
-        registry.create_worker(worker_id, state["attempt_id"], role.value,
-                               max_concurrent=controller.limits.max_concurrent_workers,
-                               max_total=controller.limits.max_worker_instances)
+        worker_id = registry.create_worker(
+            worker_id, state["attempt_id"], role.value,
+            max_concurrent=controller.limits.max_concurrent_workers,
+            max_total=controller.limits.max_worker_instances,
+        )
         registry.transition_worker(worker_id, WorkerStatus.APPROVED)
         registry.transition_worker(worker_id, WorkerStatus.RUNNING)
         operation_id = f"{state['attempt_id']}:{role.value}:model-call"
