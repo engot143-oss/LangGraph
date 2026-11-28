@@ -30,6 +30,7 @@ class PolicyEnvelope:
     expires_at: datetime
     source: str
     evidence_id: str
+    max_tool_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,8 @@ class TaskLease:
     capabilities: frozenset[str]
     issued_at: datetime
     expires_at: datetime
+    max_tool_calls: int
+    parent_lease_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -87,7 +90,11 @@ class LeaseAuthority:
             capabilities_json TEXT NOT NULL,
             issued_at TEXT NOT NULL,
             expires_at TEXT NOT NULL,
-            state TEXT NOT NULL CHECK(state IN ('ACTIVE','REVOKED','EXPIRED'))
+            state TEXT NOT NULL CHECK(state IN ('ACTIVE','REVOKED','EXPIRED')),
+            parent_lease_id TEXT,
+            max_tool_calls INTEGER NOT NULL DEFAULT 0,
+            used_tool_calls INTEGER NOT NULL DEFAULT 0,
+            child_allocated_tool_calls INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS lease_operations(
             operation_id TEXT PRIMARY KEY,
@@ -96,13 +103,57 @@ class LeaseAuthority:
             capability TEXT NOT NULL,
             target TEXT NOT NULL,
             arguments_digest TEXT NOT NULL,
-            state TEXT NOT NULL CHECK(state IN ('RESERVED','DISPATCHING','CANCELLED')),
+            state TEXT NOT NULL CHECK(state IN ('RESERVED','DISPATCHING','SUCCEEDED','FAILED','UNKNOWN','CANCELLED')),
             created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            outcome_json TEXT,
+            interruption_reason TEXT
         );
         CREATE INDEX IF NOT EXISTS lease_operations_by_lease
             ON lease_operations(lease_id, state);
         """)
+        self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        lease_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(task_leases)")}
+        for name, declaration in (
+            ("parent_lease_id", "TEXT"),
+            ("max_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+            ("used_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+            ("child_allocated_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in lease_columns:
+                self.conn.execute(f"ALTER TABLE task_leases ADD COLUMN {name} {declaration}")
+
+        operation_sql = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='lease_operations'"
+        ).fetchone()["sql"]
+        operation_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(lease_operations)")}
+        if "'UNKNOWN'" not in operation_sql or "outcome_json" not in operation_columns or "interruption_reason" not in operation_columns:
+            self.conn.execute("DROP INDEX IF EXISTS lease_operations_by_lease")
+            self.conn.execute("ALTER TABLE lease_operations RENAME TO lease_operations_legacy")
+            self.conn.executescript("""
+            CREATE TABLE lease_operations(
+                operation_id TEXT PRIMARY KEY,
+                lease_id TEXT NOT NULL REFERENCES task_leases(lease_id),
+                task_id TEXT NOT NULL REFERENCES tasks(task_id),
+                capability TEXT NOT NULL,
+                target TEXT NOT NULL,
+                arguments_digest TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('RESERVED','DISPATCHING','SUCCEEDED','FAILED','UNKNOWN','CANCELLED')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                outcome_json TEXT,
+                interruption_reason TEXT
+            );
+            INSERT INTO lease_operations(
+                operation_id,lease_id,task_id,capability,target,arguments_digest,state,created_at,updated_at
+            )
+            SELECT operation_id,lease_id,task_id,capability,target,arguments_digest,state,created_at,updated_at
+            FROM lease_operations_legacy;
+            DROP TABLE lease_operations_legacy;
+            CREATE INDEX lease_operations_by_lease ON lease_operations(lease_id,state);
+            """)
 
     def _now(self) -> datetime:
         return _aware_utc(self.clock(), "clock value")
@@ -117,6 +168,8 @@ class LeaseAuthority:
             capabilities=frozenset(json.loads(row["capabilities_json"])),
             issued_at=datetime.fromisoformat(row["issued_at"]).astimezone(timezone.utc),
             expires_at=datetime.fromisoformat(row["expires_at"]).astimezone(timezone.utc),
+            max_tool_calls=row["max_tool_calls"],
+            parent_lease_id=row["parent_lease_id"],
         )
 
     def _task_matches_lease(self, lease: sqlite3.Row, *, dispatchable: bool) -> bool:
@@ -148,6 +201,9 @@ class LeaseAuthority:
                 or not envelope.source.strip()
                 or not isinstance(envelope.evidence_id, str)
                 or not envelope.evidence_id.strip()
+                or isinstance(envelope.max_tool_calls, bool)
+                or not isinstance(envelope.max_tool_calls, int)
+                or envelope.max_tool_calls < 0
                 or expiry <= self._now()
             ):
                 return None
@@ -186,9 +242,12 @@ class LeaseAuthority:
         scope_digest: str,
         capabilities: set[str] | frozenset[str],
         expires_at: datetime,
+        max_tool_calls: int,
     ) -> TaskLease:
         now = self._now()
         requested_expiry = _aware_utc(expires_at, "lease expiry")
+        if isinstance(max_tool_calls, bool) or not isinstance(max_tool_calls, int) or max_tool_calls <= 0:
+            raise LeaseDenied("lease must have a positive integer tool-call budget")
         try:
             task = self.registry.get_task(task_id)
         except Exception as exc:
@@ -222,19 +281,19 @@ class LeaseAuthority:
         envelope_expiry = _aware_utc(envelope.expires_at, "policy expiry")
         if requested_expiry <= now or requested_expiry > envelope_expiry:
             raise LeaseDenied("lease expiry exceeds its valid policy window")
+        if max_tool_calls > envelope.max_tool_calls:
+            raise LeaseDenied("lease tool-call budget exceeds the policy envelope")
 
         lease_id = str(uuid4())
         with self.conn:
             self.conn.execute(
-                "INSERT INTO task_leases VALUES(?,?,?,?,?,?,?,'ACTIVE')",
+                "INSERT INTO task_leases(lease_id,task_id,scope_digest,policy_version,capabilities_json,"
+                "issued_at,expires_at,state,parent_lease_id,max_tool_calls,used_tool_calls,child_allocated_tool_calls) "
+                "VALUES(?,?,?,?,?,?,?,'ACTIVE',NULL,?,0,0)",
                 (
-                    lease_id,
-                    task_id,
-                    scope_digest,
-                    envelope.policy_version,
+                    lease_id, task_id, scope_digest, envelope.policy_version,
                     json.dumps(sorted(requested), separators=(",", ":")),
-                    now.isoformat(),
-                    requested_expiry.isoformat(),
+                    now.isoformat(), requested_expiry.isoformat(), max_tool_calls,
                 ),
             )
         return TaskLease(
@@ -245,7 +304,106 @@ class LeaseAuthority:
             capabilities=requested,
             issued_at=now,
             expires_at=requested_expiry,
+            max_tool_calls=max_tool_calls,
+            parent_lease_id=None,
         )
+
+    def remaining_tool_calls(self, lease_id: str) -> int:
+        row = self.conn.execute(
+            "SELECT max_tool_calls-used_tool_calls-child_allocated_tool_calls AS remaining "
+            "FROM task_leases WHERE lease_id=?",
+            (lease_id,),
+        ).fetchone()
+        if row is None:
+            raise LeaseDenied("unknown lease")
+        return int(row["remaining"])
+
+    def issue_child_lease(
+        self,
+        parent_lease_id: str,
+        *,
+        capabilities: set[str] | frozenset[str],
+        scope_digest: str,
+        expires_at: datetime,
+        max_tool_calls: int,
+    ) -> TaskLease:
+        now = self._now()
+        child_expiry = _aware_utc(expires_at, "child lease expiry")
+        if isinstance(max_tool_calls, bool) or not isinstance(max_tool_calls, int) or max_tool_calls <= 0:
+            raise LeaseDenied("child lease must have a positive integer tool-call budget")
+        try:
+            requested = frozenset(capabilities)
+        except TypeError as exc:
+            raise LeaseDenied("child capabilities must be an iterable of names") from exc
+        if not requested or any(not isinstance(cap, str) or not cap.strip() for cap in requested):
+            raise LeaseDenied("child capabilities must be a nonempty set of names")
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            parent = self.conn.execute(
+                "SELECT * FROM task_leases WHERE lease_id=?", (parent_lease_id,)
+            ).fetchone()
+            if parent is None:
+                raise LeaseDenied("unknown parent lease")
+            parent_expiry = datetime.fromisoformat(parent["expires_at"]).astimezone(timezone.utc)
+            if (
+                parent["state"] != "ACTIVE"
+                or parent_expiry <= now
+                or child_expiry <= now
+                or child_expiry > parent_expiry
+                or scope_digest != parent["scope_digest"]
+                or not self._task_matches_lease(parent, dispatchable=True)
+            ):
+                raise LeaseDenied("child lease exceeds or outlives the active parent scope")
+            parent_caps = frozenset(json.loads(parent["capabilities_json"]))
+            envelope = self._current_envelope(parent["task_id"])
+            if (
+                envelope is None
+                or envelope.policy_version != parent["policy_version"]
+                or envelope.scope_digest != scope_digest
+                or not requested.issubset(parent_caps)
+                or not requested.issubset(envelope.allowed_capabilities)
+                or not requested.issubset(self.SUPPORTED_CAPABILITIES)
+                or child_expiry > _aware_utc(envelope.expires_at, "policy expiry")
+                or max_tool_calls > envelope.max_tool_calls
+            ):
+                raise LeaseDenied("child capability, policy, or expiry exceeds parent authority")
+            reserve = self.conn.execute(
+                "UPDATE task_leases SET child_allocated_tool_calls=child_allocated_tool_calls+? "
+                "WHERE lease_id=? AND state='ACTIVE' "
+                "AND max_tool_calls-used_tool_calls-child_allocated_tool_calls>=?",
+                (max_tool_calls, parent_lease_id, max_tool_calls),
+            )
+            if reserve.rowcount != 1:
+                raise LeaseDenied("parent has insufficient unallocated tool-call budget")
+
+            lease_id = str(uuid4())
+            self.conn.execute(
+                "INSERT INTO task_leases(lease_id,task_id,scope_digest,policy_version,capabilities_json,"
+                "issued_at,expires_at,state,parent_lease_id,max_tool_calls,used_tool_calls,child_allocated_tool_calls) "
+                "VALUES(?,?,?,?,?,?,?,'ACTIVE',?,?,0,0)",
+                (
+                    lease_id, parent["task_id"], scope_digest, parent["policy_version"],
+                    json.dumps(sorted(requested), separators=(",", ":")),
+                    now.isoformat(), child_expiry.isoformat(), parent_lease_id, max_tool_calls,
+                ),
+            )
+            self.conn.commit()
+            return TaskLease(
+                lease_id=lease_id,
+                task_id=parent["task_id"],
+                scope_digest=scope_digest,
+                policy_version=parent["policy_version"],
+                capabilities=requested,
+                issued_at=now,
+                expires_at=child_expiry,
+                max_tool_calls=max_tool_calls,
+                parent_lease_id=parent_lease_id,
+            )
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            raise
 
     def reserve_operation(
         self,
@@ -291,12 +449,19 @@ class LeaseAuthority:
             spec = self.registry.get_task(lease["task_id"])["spec"]
             if not self._target_in_scope(target, spec.get("allowed_paths")):
                 raise LeaseDenied("operation target is outside the task's allowed paths")
+            if lease["max_tool_calls"] - lease["used_tool_calls"] - lease["child_allocated_tool_calls"] <= 0:
+                raise LeaseDenied("lease tool-call budget is exhausted")
             self.conn.execute(
-                "INSERT INTO lease_operations VALUES(?,?,?,?,?,?, 'RESERVED',?,?)",
+                "INSERT INTO lease_operations(operation_id,lease_id,task_id,capability,target,arguments_digest,"
+                "state,created_at,updated_at) VALUES(?,?,?,?,?,?,'RESERVED',?,?)",
                 (
                     operation_id, lease_id, lease["task_id"], capability, target,
                     arguments_digest, now.isoformat(), now.isoformat(),
                 ),
+            )
+            self.conn.execute(
+                "UPDATE task_leases SET used_tool_calls=used_tool_calls+1 WHERE lease_id=?",
+                (lease_id,),
             )
             self.conn.commit()
             return OperationReservation(operation_id, True)
@@ -368,27 +533,72 @@ class LeaseAuthority:
                 self.conn.rollback()
             raise
 
+    def mark_operation_unknown(self, lease_id: str, operation_id: str, *, reason: str) -> None:
+        if not isinstance(reason, str) or not reason.strip():
+            raise LeaseDenied("UNKNOWN transition requires an interruption reason")
+        now = self._now()
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE lease_operations SET state='UNKNOWN',interruption_reason=?,updated_at=? "
+                "WHERE operation_id=? AND lease_id=? AND state='DISPATCHING'",
+                (reason.strip(), now.isoformat(), operation_id, lease_id),
+            )
+            if cur.rowcount != 1:
+                raise LeaseDenied("only a claimed operation can be marked UNKNOWN")
+
+    def record_operation_result(self, lease_id: str, operation_id: str, *, outcome: str) -> None:
+        if outcome not in {"SUCCEEDED", "FAILED"}:
+            raise LeaseDenied("operation result must be SUCCEEDED or FAILED")
+        now = self._now()
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE lease_operations SET state=?,outcome_json=?,updated_at=? "
+                "WHERE operation_id=? AND lease_id=? AND state='DISPATCHING'",
+                (outcome, json.dumps({"outcome": outcome}, sort_keys=True), now.isoformat(), operation_id, lease_id),
+            )
+            if cur.rowcount != 1:
+                raise LeaseDenied("operation is not dispatching; UNKNOWN and terminal results cannot be overwritten")
+
     def revoke(self, lease_id: str) -> bool:
-        """Revoke a lease and cancel its operations that have not been claimed."""
+        """Revoke the lease tree; cancel queued work and mark in-flight work UNKNOWN."""
         now = self._now()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            row = self.conn.execute(
-                "SELECT state FROM task_leases WHERE lease_id=?", (lease_id,)
+            exists = self.conn.execute(
+                "SELECT 1 FROM task_leases WHERE lease_id=?", (lease_id,)
             ).fetchone()
-            if row is None:
+            if exists is None:
                 raise LeaseDenied("unknown lease")
-            if row["state"] != "ACTIVE":
+            tree = self.conn.execute(
+                "WITH RECURSIVE lease_tree(lease_id) AS ("
+                "SELECT lease_id FROM task_leases WHERE lease_id=? "
+                "UNION ALL SELECT child.lease_id FROM task_leases child "
+                "JOIN lease_tree parent ON child.parent_lease_id=parent.lease_id) "
+                "SELECT lease_id FROM lease_tree",
+                (lease_id,),
+            ).fetchall()
+            ids = [row["lease_id"] for row in tree]
+            placeholders = ",".join("?" for _ in ids)
+            active = self.conn.execute(
+                f"SELECT COUNT(*) FROM task_leases WHERE lease_id IN ({placeholders}) AND state='ACTIVE'",
+                ids,
+            ).fetchone()[0]
+            if not active:
                 self.conn.commit()
                 return False
             self.conn.execute(
-                "UPDATE task_leases SET state='REVOKED' WHERE lease_id=? AND state='ACTIVE'",
-                (lease_id,),
+                f"UPDATE task_leases SET state='REVOKED' WHERE lease_id IN ({placeholders}) AND state='ACTIVE'",
+                ids,
             )
             self.conn.execute(
-                "UPDATE lease_operations SET state='CANCELLED',updated_at=? "
-                "WHERE lease_id=? AND state='RESERVED'",
-                (now.isoformat(), lease_id),
+                f"UPDATE lease_operations SET state='CANCELLED',updated_at=? "
+                f"WHERE lease_id IN ({placeholders}) AND state='RESERVED'",
+                [now.isoformat(), *ids],
+            )
+            self.conn.execute(
+                f"UPDATE lease_operations SET state='UNKNOWN',interruption_reason=?,updated_at=? "
+                f"WHERE lease_id IN ({placeholders}) AND state='DISPATCHING'",
+                ["lease tree revoked while operation was dispatching", now.isoformat(), *ids],
             )
             self.conn.commit()
             return True
