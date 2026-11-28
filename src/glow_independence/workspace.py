@@ -40,6 +40,25 @@ class WorkspaceManager:
             raise WorkspaceError(completed.stderr.strip()[:1000] or f"git exit {completed.returncode}")
         return completed.stdout.strip()
 
+    @classmethod
+    def source_identity(cls, source: Path | str) -> str:
+        """Bind an approval to a clean repository revision and its complete Git tree."""
+        source_path = Path(source).resolve(strict=True)
+        if not source_path.is_dir() or not (source_path / ".git").exists():
+            raise WorkspaceError("source must be an existing Git repository")
+        top = Path(cls._git(["-C", str(source_path), "rev-parse", "--show-toplevel"])).resolve()
+        if top != source_path:
+            raise WorkspaceError("repository_path must be the repository root")
+        dirty = cls._git(
+            ["-C", str(source_path), "status", "--porcelain", "--untracked-files=all"]
+        )
+        if dirty:
+            raise WorkspaceError("source working tree is dirty; approval requires a clean baseline")
+        revision = cls._git(["-C", str(source_path), "rev-parse", "HEAD"])
+        tree = cls._git(["-C", str(source_path), "rev-parse", "HEAD^{tree}"])
+        identity = f"source-v1\\0{revision}\\0{tree}\\0clean"
+        return sha256(identity.encode("utf-8")).hexdigest()
+
     def create(self, source: Path | str, task_id: str) -> IsolatedWorkspace:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", task_id):
             raise WorkspaceError("unsafe task id")
