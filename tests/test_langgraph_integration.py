@@ -381,6 +381,11 @@ class LangGraphIntegrationTests(unittest.TestCase):
             harness.backend.calls,
             [WorkerRole.INVESTIGATOR, WorkerRole.TEST_AUTHOR, WorkerRole.BUILDER],
         )
+        workspace_dirs = list(harness.workspace_root.iterdir())
+        self.assertEqual(len(workspace_dirs), 1)
+        test_file = workspace_dirs[0] / "tests" / "test_sample.py"
+        self.assertIn("# RED_EXPECTED", test_file.read_text(encoding="utf-8"))
+        self.assertNotIn("modified by builder", test_file.read_text(encoding="utf-8"))
 
     def test_checkpoint_survives_reopen_and_matching_review_completes_once(self):
         harness = self.make_harness()
