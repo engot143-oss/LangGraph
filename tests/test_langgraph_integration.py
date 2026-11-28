@@ -294,6 +294,71 @@ class LangGraphIntegrationTests(unittest.TestCase):
         self.assertEqual(completed["task_state"], "Completed")
         self.assertEqual(len(harness.backend.calls), 4)
 
+    def test_reviewer_requested_repair_creates_new_attempt_then_completes(self):
+        harness = self.make_harness(
+            patches=(PATCH_ONE, PATCH_TWO),
+            exit_codes=(0, 0),
+            max_repairs=1,
+        )
+        first = harness.graph.invoke(harness.task_state, harness.config)
+        first_packet = first["__interrupt__"][0].value
+
+        second = harness.graph.invoke(
+            self.resume_command(self.review(first_packet, decision="repair_required")),
+            harness.config,
+        )
+        self.assertEqual(len(second["__interrupt__"]), 1)
+        second_packet = second["__interrupt__"][0].value
+        self.assertEqual(second_packet["attempt_id"], "integration-001-attempt-2")
+
+        completed = harness.graph.invoke(
+            self.resume_command(self.review(second_packet)),
+            harness.config,
+        )
+        self.assertEqual(completed["task_state"], "Completed")
+        self.assertEqual(len(harness.backend.calls), 4)
+
+    def test_rejected_review_blocks_task(self):
+        harness = self.make_harness()
+        pending = harness.graph.invoke(harness.task_state, harness.config)
+        packet = pending["__interrupt__"][0].value
+
+        result = harness.graph.invoke(
+            self.resume_command(self.review(packet, decision="rejected")),
+            harness.config,
+        )
+
+        self.assertEqual(result["task_state"], "Blocked")
+        self.assertEqual(
+            harness.registry.conn.execute("SELECT COUNT(*) FROM acceptances").fetchone()[0],
+            1,
+        )
+
+    def test_invalid_external_review_evidence_is_rejected(self):
+        invalid_reviews = (
+            {"reviewer": "internal-verifier"},
+            {"task_id": "different-task"},
+            {"attempt_id": "different-attempt"},
+            {"patch_digest": "0" * 64},
+            {"decision": "unknown"},
+            {"evidence": []},
+        )
+        for override in invalid_reviews:
+            with self.subTest(override=override):
+                harness = self.make_harness()
+                pending = harness.graph.invoke(harness.task_state, harness.config)
+                packet = pending["__interrupt__"][0].value
+                response = self.review(packet)
+                response.update(override)
+
+                with self.assertRaises(ValueError):
+                    harness.graph.invoke(self.resume_command(response), harness.config)
+
+                self.assertEqual(
+                    harness.registry.conn.execute("SELECT COUNT(*) FROM acceptances").fetchone()[0],
+                    0,
+                )
+
     def test_repair_limit_blocks_after_final_failed_check(self):
         harness = self.make_harness(
             patches=(PATCH_ONE, PATCH_TWO),
