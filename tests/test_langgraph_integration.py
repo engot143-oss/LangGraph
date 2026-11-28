@@ -373,6 +373,10 @@ class LangGraphIntegrationTests(unittest.TestCase):
         self.assertNotEqual(pending["red_test"]["exit_code"], 0)
         self.assertEqual(pending["checks"][0]["exit_code"], 0)
         self.assertTrue(pending["checks"][0]["passed"])
+        workspace = harness.workspace_manager.resolve(
+            pending["workspace_id"], harness.repo, pending["base_revision"], harness.task.task_id
+        )
+        self.assertNotIn("__pycache__", harness.workspace_manager.cumulative_patch(workspace))
 
     def test_wrong_red_marker_blocks_builder(self):
         from glow_independence.workflow import GraphBuildError
