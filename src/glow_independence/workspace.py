@@ -60,6 +60,11 @@ class WorkspaceManager:
         identity = f"source-v1\\0{revision}\\0{tree}\\0clean"
         return sha256(identity.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _is_bytecode_path(relative: str) -> bool:
+        path = Path(relative)
+        return "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}
+
     def create(self, source: Path | str, task_id: str) -> IsolatedWorkspace:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", task_id):
             raise WorkspaceError("unsafe task id")
@@ -203,15 +208,21 @@ class WorkspaceManager:
     def changed_paths(self, workspace: IsolatedWorkspace) -> tuple[str, ...]:
         tracked = set(self._git(["diff", "--name-only", "HEAD"], cwd=workspace.path).splitlines())
         untracked = set(self._git(["ls-files", "--others", "--exclude-standard"], cwd=workspace.path).splitlines())
-        return tuple(sorted(tracked | untracked))
+        changed = tracked | untracked
+        return tuple(sorted(path for path in changed if not self._is_bytecode_path(path)))
 
     def cumulative_patch(self, workspace: IsolatedWorkspace) -> str:
-        patch = self._git(["diff", "--binary", "HEAD"], cwd=workspace.path)
+        patch = self._git([
+            "diff", "--binary", "HEAD", "--", ".",
+            ":(exclude,glob)**/__pycache__/**",
+            ":(exclude,glob)**/*.pyc",
+            ":(exclude,glob)**/*.pyo",
+        ], cwd=workspace.path)
         # Include newly-created files in a cumulative patch without staging user changes.
         untracked = self._git(["ls-files", "--others", "--exclude-standard"], cwd=workspace.path).splitlines()
         for relative in untracked:
             # Python test execution may create bytecode caches; they are not source artifacts.
-            if Path(relative).suffix in {".pyc", ".pyo"}:
+            if self._is_bytecode_path(relative):
                 continue
             path = (workspace.path / relative).resolve(strict=True)
             if workspace.path not in path.parents:
