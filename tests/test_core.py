@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -191,6 +192,19 @@ class CoreTests(unittest.TestCase):
             self.assertIn("return 2", manager.cumulative_patch(workspace))
             manager.cleanup(workspace, {workspace.workspace_id})
             self.assertFalse(workspace.path.exists())
+
+    def test_sandbox_disables_python_bytecode_for_fresh_test_reruns(self):
+        sandbox = BubblewrapSandbox(executable="/usr/bin/true")
+        sandbox.probe = lambda: (True, "synthetic probe")
+        process = Mock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as temp:
+            with patch("glow_independence.sandbox.subprocess.Popen", return_value=process) as popen:
+                sandbox.run(("/usr/bin/true",), worktree=Path(temp))
+
+        args = popen.call_args.args[0]
+        triples = [args[index:index + 3] for index in range(len(args) - 2)]
+        self.assertIn(["--setenv", "PYTHONDONTWRITEBYTECODE", "1"], triples)
 
     def test_sandbox_fails_closed_when_backend_is_absent(self):
         sandbox = BubblewrapSandbox(executable="glow-no-such-sandbox-binary")
