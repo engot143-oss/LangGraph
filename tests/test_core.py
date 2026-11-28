@@ -266,6 +266,8 @@ class CoreTests(unittest.TestCase):
 """
             changed = manager.apply_patch(workspace, patch, ("src/",))
             self.assertEqual(changed, ("src/hello.py",))
+            replayed = manager.apply_patch(workspace, patch, ("src/",))
+            self.assertEqual(replayed, changed, "replaying a completed patch must be idempotent")
             self.assertIn("return 2", manager.cumulative_patch(workspace))
             manager.cleanup(workspace, {workspace.workspace_id})
             self.assertFalse(workspace.path.exists())
