@@ -23,6 +23,7 @@ from glow_independence.registry import RegistryError, StaleUpdate, TaskRegistry
 from glow_independence.sandbox import BubblewrapSandbox, SandboxUnavailable
 from glow_independence.workers import SkillCatalog, WorkerFactory
 from glow_independence.workspace import WorkspaceError, WorkspaceManager
+from glow_independence.workflow import classify_expected_red
 
 
 def make_task(**overrides):
@@ -79,6 +80,62 @@ class CoreTests(unittest.TestCase):
                 test_first_command=("/usr/bin/python3", "-m", "unittest"),
                 expected_red_marker="expected failure",
             ).validate()
+
+    def test_expected_red_requires_one_assertion_failure_with_marker(self):
+        valid = CommandResult(
+            ("python", "-m", "unittest"), 1,
+            "FAIL: test_value (tests.test_sample.TestValue)\\n"
+            "AssertionError: expected 2, got 1\\n"
+            "Ran 1 test in 0.001s\\nFAILED (failures=1)\\n",
+            "", False, False,
+        )
+        evidence = classify_expected_red(valid, "expected 2, got 1")
+        self.assertEqual(evidence["test_outcome"], "FAILED")
+        self.assertEqual(evidence["execution_status"], "COMPLETED")
+        self.assertTrue(evidence["expected_red_verified"])
+        self.assertEqual(evidence["reason"], "EXPECTED_ASSERTION_FAILURE")
+
+    def test_expected_red_rejects_marker_with_passing_tests(self):
+        result = CommandResult(
+            ("python", "-m", "unittest"), 0,
+            "expected failure marker\\nRan 1 test in 0.001s\\nOK\\n",
+            "", False, False,
+        )
+        evidence = classify_expected_red(result, "expected failure marker")
+        self.assertFalse(evidence["expected_red_verified"])
+        self.assertEqual(evidence["test_outcome"], "PASSED")
+
+    def test_expected_red_rejects_marker_with_unrelated_error(self):
+        result = CommandResult(
+            ("python", "-m", "unittest"), 1,
+            "ERROR: test_import (tests.test_sample.TestValue)\\n"
+            "ModuleNotFoundError: expected marker printed by setup\\n"
+            "Ran 1 test in 0.001s\\nFAILED (errors=1)\\n",
+            "", False, False,
+        )
+        evidence = classify_expected_red(result, "expected marker")
+        self.assertFalse(evidence["expected_red_verified"])
+        self.assertEqual(evidence["reason"], "UNRELATED_OR_INFRASTRUCTURE_FAILURE")
+
+    def test_expected_red_timeout_before_or_after_marker_is_incomplete(self):
+        for output in ("", "FAIL: test_value\\nAssertionError: expected\\n"):
+            with self.subTest(output=output):
+                result = CommandResult(("python",), 1, output, "", True, False)
+                evidence = classify_expected_red(result, "expected")
+                self.assertFalse(evidence["expected_red_verified"])
+                self.assertEqual(evidence["execution_status"], "TIMED_OUT")
+
+    def test_expected_red_truncated_and_malformed_results_are_not_accepted(self):
+        truncated = CommandResult(
+            ("python",), 1, "FAIL: test_value\\nAssertionError: expected",
+            "", False, True,
+        )
+        malformed = CommandResult(("python",), 1, "AssertionError: expected", "", False, False)
+        for result in (truncated, malformed):
+            evidence = classify_expected_red(result, "expected")
+            self.assertFalse(evidence["expected_red_verified"])
+        self.assertEqual(classify_expected_red(truncated, "expected")["execution_status"], "TRUNCATED")
+        self.assertEqual(classify_expected_red(malformed, "expected")["reason"], "MALFORMED_TEST_RESULTS")
 
     def test_scope_digest_changes_when_scope_changes(self):
         original = make_task()
