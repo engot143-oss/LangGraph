@@ -65,13 +65,18 @@ try:
 except OSError:
     outside_visible = False
 try:
+    open(outside, "w", encoding="utf-8").write("sandbox-write")
+    outside_write_succeeded = True
+except OSError:
+    outside_write_succeeded = False
+try:
     connection = socket.create_connection(("127.0.0.1", port), timeout=0.4)
     connection.close()
     network_reached = True
 except OSError:
     network_reached = False
 open("/work/inside.txt", "w", encoding="utf-8").write("workspace-write-ok")
-print(json.dumps({"outside_visible": outside_visible, "network_reached": network_reached}))
+print(json.dumps({"outside_visible": outside_visible, "outside_write_succeeded": outside_write_succeeded, "network_reached": network_reached}))
 """
         result = sandbox.run(
             [PYTHON, "-c", filesystem_network_code, str(host_sentinel), str(port)],
@@ -80,6 +85,7 @@ print(json.dumps({"outside_visible": outside_visible, "network_reached": network
         require(result.exit_code == 0 and not result.timed_out, "filesystem/network probe completed")
         report = json.loads(result.stdout)
         require(not report["outside_visible"], "host-only sentinel is not visible inside the sandbox")
+        require(not report["outside_write_succeeded"], "sandbox cannot write the host-only sentinel path")
         require((worktree / "inside.txt").read_text(encoding="utf-8") == "workspace-write-ok",
                 "sandbox can write inside the approved worktree")
         require(host_sentinel.read_text(encoding="utf-8") == "host-secret-marker",
@@ -128,7 +134,7 @@ else:
             [PYTHON, "-c", "import sys; sys.stdout.write('x' * 8192); sys.stdout.flush()"],
             worktree=worktree,
         )
-        require(output_result.output_truncated and len(output_result.stdout) == output_limit,
+        require(not output_result.timed_out and output_result.output_truncated and len(output_result.stdout) == output_limit,
                 "captured output is bounded and truncation is reported")
 
     print("PASS: host Bubblewrap validation completed")
