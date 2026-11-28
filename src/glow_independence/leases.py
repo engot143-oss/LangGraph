@@ -115,45 +115,59 @@ class LeaseAuthority:
         self._migrate_schema()
 
     def _migrate_schema(self) -> None:
-        lease_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(task_leases)")}
-        for name, declaration in (
-            ("parent_lease_id", "TEXT"),
-            ("max_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
-            ("used_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
-            ("child_allocated_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
-        ):
-            if name not in lease_columns:
-                self.conn.execute(f"ALTER TABLE task_leases ADD COLUMN {name} {declaration}")
+        """Apply lease-table upgrades in one recoverable SQLite transaction."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            lease_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(task_leases)")}
+            for name, declaration in (
+                ("parent_lease_id", "TEXT"),
+                ("max_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+                ("used_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+                ("child_allocated_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in lease_columns:
+                    self.conn.execute(f"ALTER TABLE task_leases ADD COLUMN {name} {declaration}")
 
-        operation_sql = self.conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='lease_operations'"
-        ).fetchone()["sql"]
-        operation_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(lease_operations)")}
-        if "'UNKNOWN'" not in operation_sql or "outcome_json" not in operation_columns or "interruption_reason" not in operation_columns:
-            self.conn.execute("DROP INDEX IF EXISTS lease_operations_by_lease")
-            self.conn.execute("ALTER TABLE lease_operations RENAME TO lease_operations_legacy")
-            self.conn.executescript("""
-            CREATE TABLE lease_operations(
-                operation_id TEXT PRIMARY KEY,
-                lease_id TEXT NOT NULL REFERENCES task_leases(lease_id),
-                task_id TEXT NOT NULL REFERENCES tasks(task_id),
-                capability TEXT NOT NULL,
-                target TEXT NOT NULL,
-                arguments_digest TEXT NOT NULL,
-                state TEXT NOT NULL CHECK(state IN ('RESERVED','DISPATCHING','SUCCEEDED','FAILED','UNKNOWN','CANCELLED')),
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                outcome_json TEXT,
-                interruption_reason TEXT
-            );
-            INSERT INTO lease_operations(
-                operation_id,lease_id,task_id,capability,target,arguments_digest,state,created_at,updated_at
-            )
-            SELECT operation_id,lease_id,task_id,capability,target,arguments_digest,state,created_at,updated_at
-            FROM lease_operations_legacy;
-            DROP TABLE lease_operations_legacy;
-            CREATE INDEX lease_operations_by_lease ON lease_operations(lease_id,state);
-            """)
+            operation_sql = self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='lease_operations'"
+            ).fetchone()["sql"]
+            operation_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(lease_operations)")}
+            if "'UNKNOWN'" not in operation_sql or "outcome_json" not in operation_columns or "interruption_reason" not in operation_columns:
+                self.conn.execute("DROP INDEX IF EXISTS lease_operations_by_lease")
+                self.conn.execute("ALTER TABLE lease_operations RENAME TO lease_operations_legacy")
+                self.conn.execute("""
+                    CREATE TABLE lease_operations(
+                        operation_id TEXT PRIMARY KEY,
+                        lease_id TEXT NOT NULL REFERENCES task_leases(lease_id),
+                        task_id TEXT NOT NULL REFERENCES tasks(task_id),
+                        capability TEXT NOT NULL,
+                        target TEXT NOT NULL,
+                        arguments_digest TEXT NOT NULL,
+                        state TEXT NOT NULL CHECK(state IN (
+                            'RESERVED','DISPATCHING','SUCCEEDED','FAILED','UNKNOWN','CANCELLED'
+                        )),
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        outcome_json TEXT,
+                        interruption_reason TEXT
+                    )
+                """)
+                self.conn.execute("""
+                    INSERT INTO lease_operations(
+                        operation_id,lease_id,task_id,capability,target,arguments_digest,state,created_at,updated_at
+                    )
+                    SELECT operation_id,lease_id,task_id,capability,target,arguments_digest,state,created_at,updated_at
+                    FROM lease_operations_legacy
+                """)
+                self.conn.execute("DROP TABLE lease_operations_legacy")
+                self.conn.execute(
+                    "CREATE INDEX lease_operations_by_lease ON lease_operations(lease_id,state)"
+                )
+            self.conn.commit()
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            raise
 
     def _now(self) -> datetime:
         return _aware_utc(self.clock(), "clock value")
