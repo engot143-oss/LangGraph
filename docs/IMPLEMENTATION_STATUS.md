@@ -2,11 +2,11 @@
 
 ## Prototype evidence — PR #1
 
-The approved prototype work is on branch `codex/p0-langgraph-runtime-ci` and remains in an open draft pull request. The reviewed code revision is `22b1f92cd7f465b8cac7255bf0f9f9762585d146`; it is committed to the branch with no uncommitted workspace state.
+The approved prototype work is on branch `codex/p0-langgraph-runtime-ci` and remains in an open draft pull request. The reviewed code revision is `9a6a863a6d5e8c0391933f4b739c5a4639e1e467`; it is committed to the branch with no uncommitted workspace state.
 
-- GitHub Actions run [46132841080](https://github.com/engot143-oss/LangGraph/actions/runs/46132841080), executed against this exact code revision: **PASS**.
+- GitHub Actions run [46133171477](https://github.com/engot143-oss/LangGraph/actions/runs/46132841080), executed against this exact code revision: **PASS**.
 - Named CI checks: pinned dependency installation, `python -m compileall -q src tests`, and `python -m unittest discover -s tests -v`.
-- Test result: **42 passed, 0 skipped**.
+- Test result: **43 passed, 0 skipped**.
 - CI runs on GitHub's Linux runner with pinned LangGraph and SQLite checkpoint dependencies. Tests use synthetic repositories and deterministic workers; no external model/provider is called.
 
 ## Capability evidence
@@ -16,9 +16,9 @@ The approved prototype work is on branch `codex/p0-langgraph-runtime-ci` and rem
 | Role-specific patch boundaries | **Implemented / Tested** | Full patch paths are validated before application. Builder and test-author mixed allowed/forbidden patches in both orders are rejected; tests compare changed paths and workspace content hashes. |
 | Patch failure atomicity | **Implemented / Tested** | A failure injected after Git applies a patch restores the workspace snapshot. Rename/copy, symlink-mode, and generated-bytecode patches are rejected; deletions are path-checked. Existing symlink traversal is blocked. |
 | Expected-red gate | **Implemented / Tested** | Completed Python unittest output must show exactly one assertion failure, with the approved marker on its `AssertionError` line. Passing runs, unrelated errors, timeouts, truncated output, markers printed outside the assertion, and malformed results do not authorize the builder. Outcome, execution status, gate status, and reason are separate; bounded output is retained in content-addressed artifacts. The parser is scoped to standard unittest output. |
-| Source and scope binding | **Implemented / Tested** | Approval binds a clean source identity derived from HEAD and its Git tree. Changed or dirty sources are rejected before authorization. Red evidence, worker context, checks, checkpointed task state, and external review carry the source identity and scope digest; review must echo both. |
+| Source and scope binding | **Implemented / Tested** | Approval binds a clean source identity derived from HEAD and its Git tree. Changed or dirty sources are rejected before authorization, and workspace creation rechecks the approved identity before and after cloning. Red evidence, worker context, checks, checkpointed task state, and external review carry the source identity and scope digest; review must echo both. |
 | Patch and worker replay | **Implemented / Tested** | Already-applied patches are recognized through reverse-apply validation. Tests interrupt after both test-author and builder patches are applied, reopen the SQLite-backed graph, and verify that the patch stays intact and the workflow resumes using new bounded worker/operation IDs. |
-| Repair budget across checkpoint reopen | **Implemented / Tested** | A review-required repair survives SQLite close/reopen; the stored repair count remains 1 and prior worker calls are not repeated. The repair-limit test blocks after the configured number of failed attempts. Restart specifically at the exhausted limit remains unverified. |
+| Repair budget across checkpoint reopen | **Implemented / Tested** | A review-required repair survives SQLite close/reopen; the stored repair count remains 1 and prior worker calls are not repeated. The repair-limit test blocks after the configured number of failed attempts. Restart at the exhausted repair limit is covered by checkpoint state inspection; the graph remains blocked with the configured repair count and no worker calls are repeated. |
 | Bytecode handling | **Implemented / Tested** | Change and patch accounting excludes `.pyc`, `.pyo`, and `__pycache__`; agent patches to those paths are rejected. Python cache output is redirected to sandbox `/tmp`. Tests verify bytecode does not hide source changes. |
 | Process kill during Git patch application | **Unverified** | Exceptions after a patch is applied roll back, and completed patches replay safely after checkpoint loss. A hard process termination mid-`git apply` is not fault-injected. |
 | Bubblewrap isolation on a real host | **Unverified** | CI checks command construction and uses controlled synthetic subprocess fixtures; it does not establish Bubblewrap isolation on the target host. |
