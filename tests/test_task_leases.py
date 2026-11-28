@@ -35,6 +35,7 @@ class TaskLeaseTests(unittest.TestCase):
             expires_at=self.now + timedelta(hours=1),
             source="synthetic-test-policy",
             evidence_id="test-evidence-1",
+            max_tool_calls=10,
         )
         self.policy_provider = FakePolicyProvider(self.envelope)
         self.authority = LeaseAuthority(self.registry, self.policy_provider, clock=lambda: self.now)
@@ -55,6 +56,7 @@ class TaskLeaseTests(unittest.TestCase):
             scope_digest=self.digest,
             capabilities={capability},
             expires_at=self.now + timedelta(minutes=30),
+            max_tool_calls=5,
         )
 
     def _reserve(self, lease_id: str, operation_id: str = "op-1", target: str = "src/foo.py"):
