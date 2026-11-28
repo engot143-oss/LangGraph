@@ -1,7 +1,7 @@
-"""Executable checks for the proposed synthetic review-only pilot profile.
+"""Executable checks for configurable limits and the default no-model backend.
 
-These tests exercise existing, configurable safety controls only. They do not
-enable agent dispatch, a model backend, repository execution, or external tools.
+These tests do not establish a read-only task profile or authorize live dispatch.
+They exercise existing guard interfaces only; no production settings are changed.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from glow_independence.workers import (
 def synthetic_task() -> TaskSpec:
     return TaskSpec(
         task_id="pilot-synthetic",
-        objective="Exercise the no-model review profile",
+        objective="Exercise the no-model backend guard",
         bug_report="Synthetic fixture only",
         repository_path=Path("/tmp/pilot-synthetic"),
         source_identity="synthetic-source",
@@ -32,21 +32,19 @@ def synthetic_task() -> TaskSpec:
     )
 
 
-class GovernancePilotProfileTests(unittest.TestCase):
+class GovernanceLimitTests(unittest.TestCase):
     def setUp(self) -> None:
-        # Draft profile values are explicit in the test; project-wide defaults
-        # remain unchanged until separately approved and implemented.
+        # Explicit draft values; project-wide defaults remain unchanged.
         self.limits = Limits(
             max_concurrent_workers=2,
             max_worker_instances=2,
             max_depth=1,
-            max_repairs=0,
             paid_calls_enabled=False,
         )
         self.controller = Controller(self.limits)
         self.factory = WorkerFactory(self.controller)
 
-    def test_review_profile_allows_two_workers_and_blocks_excess_or_nested_work(self) -> None:
+    def test_configured_worker_caps_allow_two_and_reject_excess_or_nested_work(self) -> None:
         _, first_role, _ = self.factory.create(
             WorkerRole.INVESTIGATOR, active=0, total_allocated=0, depth=0
         )
@@ -69,7 +67,7 @@ class GovernancePilotProfileTests(unittest.TestCase):
                 WorkerRole.BUILDER, active=0, total_allocated=0, depth=2
             )
 
-    def test_review_profile_cannot_make_model_calls_or_enable_paid_calls(self) -> None:
+    def test_no_model_backend_fails_closed_and_paid_calls_stay_disabled(self) -> None:
         self.assertFalse(self.limits.paid_calls_enabled)
         backend = NoModelBackend()
         skill = SkillCatalog().get_for_role(WorkerRole.INVESTIGATOR)
