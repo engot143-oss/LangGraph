@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
+
+from .controller import validate_patch_paths
+
+
+class WorkspaceError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class IsolatedWorkspace:
+    workspace_id: str
+    path: Path
+    source_path: Path
+    base_revision: str
+    task_id: str
+
+
+class WorkspaceManager:
+    """Creates a framework-owned local clone; refuses dirty or ambiguous inputs."""
+
+    def __init__(self, root: Path | str) -> None:
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _git(args: list[str], *, cwd: Path | None = None) -> str:
+        env = {"PATH": "/usr/bin:/bin", "HOME": tempfile.gettempdir(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+        completed = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=20, check=False)
+        if completed.returncode:
+            raise WorkspaceError(completed.stderr.strip()[:1000] or f"git exit {completed.returncode}")
+        return completed.stdout.strip()
+
+    def create(self, source: Path | str, task_id: str) -> IsolatedWorkspace:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", task_id):
+            raise WorkspaceError("unsafe task id")
+        source_path = Path(source).resolve(strict=True)
+        if not source_path.is_dir() or not (source_path / ".git").exists():
+            raise WorkspaceError("source must be an existing Git repository")
+        top = Path(self._git(["-C", str(source_path), "rev-parse", "--show-toplevel"])).resolve()
+        if top != source_path:
+            raise WorkspaceError("repository_path must be the repository root")
+        dirty = self._git(["-C", str(source_path), "status", "--porcelain", "--untracked-files=all"])
+        if dirty:
+            raise WorkspaceError("source working tree is dirty; preserve changes and establish a reviewed baseline first")
+        base = self._git(["-C", str(source_path), "rev-parse", "HEAD"])
+        workspace_id = f"{task_id}-{uuid4().hex[:10]}"
+        destination = self.root / workspace_id
+        self._git(["clone", "--no-hardlinks", "--local", "--", str(source_path), str(destination)])
+        self._git(["checkout", "--detach", base], cwd=destination)
+        return IsolatedWorkspace(workspace_id, destination.resolve(), source_path, base, task_id)
+
+    def resolve(self, workspace_id: str, source_path: Path, base_revision: str, task_id: str) -> IsolatedWorkspace:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}-[a-f0-9]{10}", workspace_id):
+            raise WorkspaceError("invalid framework workspace id")
+        path = (self.root / workspace_id).resolve(strict=True)
+        if path.parent != self.root:
+            raise WorkspaceError("workspace path escaped managed root")
+        observed = self._git(["rev-parse", "HEAD"], cwd=path)
+        if observed != base_revision:
+            raise WorkspaceError("workspace base revision changed unexpectedly")
+        return IsolatedWorkspace(workspace_id, path, source_path.resolve(), base_revision, task_id)
+
+    def apply_patch(self, workspace: IsolatedWorkspace, patch: str, allowed_paths: tuple[str, ...]) -> tuple[str, ...]:
+        if len(patch.encode("utf-8")) > 2_000_000:
+            raise WorkspaceError("patch exceeds size limit")
+        patch_paths = set(validate_patch_paths(patch, allowed_paths))
+        before = set(self.changed_paths(workspace))
+        fd, patch_temp = tempfile.mkstemp(prefix="glow-candidate-", suffix=".patch", dir=self.root)
+        os.close(fd)
+        patch_file = Path(patch_temp)
+        patch_file.write_text(patch, encoding="utf-8")
+        try:
+            self._git(["apply", "--check", str(patch_file)], cwd=workspace.path)
+            self._git(["apply", str(patch_file)], cwd=workspace.path)
+            observed = set(self.changed_paths(workspace))
+            if observed != before | patch_paths:
+                raise WorkspaceError(f"applied paths differ from validated paths: {sorted(observed)!r}")
+            return tuple(sorted(observed))
+        finally:
+            patch_file.unlink(missing_ok=True)
+
+    def changed_paths(self, workspace: IsolatedWorkspace) -> tuple[str, ...]:
+        tracked = set(self._git(["diff", "--name-only", "HEAD"], cwd=workspace.path).splitlines())
+        untracked = set(self._git(["ls-files", "--others", "--exclude-standard"], cwd=workspace.path).splitlines())
+        return tuple(sorted(tracked | untracked))
+
+    def cumulative_patch(self, workspace: IsolatedWorkspace) -> str:
+        patch = self._git(["diff", "--binary", "HEAD"], cwd=workspace.path)
+        # Include newly-created files in a cumulative patch without staging user changes.
+        untracked = self._git(["ls-files", "--others", "--exclude-standard"], cwd=workspace.path).splitlines()
+        for relative in untracked:
+            path = (workspace.path / relative).resolve(strict=True)
+            if workspace.path not in path.parents:
+                raise WorkspaceError("untracked artifact escaped workspace")
+            data = path.read_bytes()
+            if b"\0" in data:
+                raise WorkspaceError("binary new-file patches are not supported in v0.1")
+            text = data.decode("utf-8")
+            patch += f"diff --git a/{relative} b/{relative}\nnew file mode 100644\n--- /dev/null\n+++ b/{relative}\n@@ -0,0 +1,{len(text.splitlines())} @@\n"
+            patch += "".join("+" + line for line in text.splitlines(keepends=True))
+            if text and not text.endswith("\n"):
+                patch += "\n"
+        return patch
+
+    def collect_context(self, workspace: IsolatedWorkspace, allowed_paths: tuple[str, ...], *, max_file_bytes: int = 64000, max_total_bytes: int = 256000) -> dict[str, str]:
+        tracked = self._git(["ls-files"], cwd=workspace.path).splitlines()
+        prefixes = tuple(Path(p).as_posix().rstrip("/") for p in allowed_paths)
+        result: dict[str, str] = {}
+        total = 0
+        for relative in tracked:
+            if not any(relative == prefix or relative.startswith(prefix + "/") for prefix in prefixes):
+                continue
+            name = Path(relative).name.lower()
+            if any(token in name for token in ("secret", "credential", "token", "private", ".env", "id_rsa", "id_ed25519")):
+                continue
+            raw_candidate = workspace.path / relative
+            if raw_candidate.is_symlink():
+                continue
+            candidate = raw_candidate.resolve(strict=True)
+            if workspace.path not in candidate.parents or not candidate.is_file():
+                continue
+            if candidate.stat().st_size > max_file_bytes or total + candidate.stat().st_size > max_total_bytes:
+                continue
+            data = candidate.read_bytes()
+            if b"\0" in data:
+                continue
+            try:
+                content = data.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            result[relative] = content
+            total += len(data)
+        return result
+
+    def cleanup(self, workspace: IsolatedWorkspace, owned_workspace_ids: set[str]) -> None:
+        if workspace.workspace_id not in owned_workspace_ids:
+            raise WorkspaceError("refusing to remove a workspace not proven to be framework-owned")
+        path = (self.root / workspace.workspace_id).resolve(strict=True)
+        if path.parent != self.root or path == Path(path.anchor):
+            raise WorkspaceError("unsafe cleanup path")
+        if path != workspace.path.resolve(strict=True):
+            raise WorkspaceError("workspace identity/path mismatch")
+        shutil.rmtree(path)
