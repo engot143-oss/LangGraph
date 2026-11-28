@@ -111,7 +111,7 @@ class _ControlledCommandSandbox:
             text=True,
             timeout=10,
             check=False,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": "/tmp/pycache"},
         )
         return CommandResult(tuple(argv), completed.returncode, completed.stdout, completed.stderr, False, False)
 
