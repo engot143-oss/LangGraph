@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import sqlite3
+from pathlib import PurePosixPath
 from typing import Callable, Protocol
 from uuid import uuid4
 
@@ -116,6 +117,66 @@ class LeaseAuthority:
             expires_at=datetime.fromisoformat(row["expires_at"]).astimezone(timezone.utc),
         )
 
+    def _task_matches_lease(self, lease: sqlite3.Row, *, dispatchable: bool) -> bool:
+        task = self.conn.execute(
+            "SELECT state,spec_json FROM tasks WHERE task_id=?", (lease["task_id"],)
+        ).fetchone()
+        if task is None:
+            return False
+        allowed_states = {TaskStatus.APPROVED.value, TaskStatus.IN_PROGRESS.value}
+        if dispatchable and task["state"] not in allowed_states:
+            return False
+        try:
+            spec = json.loads(task["spec_json"])
+        except (TypeError, json.JSONDecodeError):
+            return False
+        return spec.get("scope_digest") == lease["scope_digest"]
+
+    def _current_envelope(self, task_id: str) -> PolicyEnvelope | None:
+        try:
+            envelope = self.policy_provider.get_envelope(task_id)
+            expiry = _aware_utc(envelope.expires_at, "policy expiry")
+            if (
+                not isinstance(envelope.policy_version, str)
+                or not envelope.policy_version.strip()
+                or not isinstance(envelope.scope_digest, str)
+                or not isinstance(envelope.allowed_capabilities, (set, frozenset))
+                or any(not isinstance(cap, str) or not cap.strip() for cap in envelope.allowed_capabilities)
+                or not isinstance(envelope.source, str)
+                or not envelope.source.strip()
+                or not isinstance(envelope.evidence_id, str)
+                or not envelope.evidence_id.strip()
+                or expiry <= self._now()
+            ):
+                return None
+            return envelope
+        except Exception:
+            return None
+
+    @staticmethod
+    def _target_in_scope(target: str, allowed_paths: object) -> bool:
+        if (
+            not isinstance(target, str)
+            or not target
+            or "\\" in target
+            or ":" in target
+        ):
+            return False
+        path = PurePosixPath(target)
+        if path.is_absolute() or not path.parts or any(part in {"", ".", ".."} for part in path.parts):
+            return False
+        if not isinstance(allowed_paths, list) or not allowed_paths:
+            return False
+        for item in allowed_paths:
+            if not isinstance(item, str) or not item or "\\" in item or ":" in item:
+                continue
+            root = PurePosixPath(item)
+            if root.is_absolute() or any(part in {"", ".", ".."} for part in root.parts):
+                continue
+            if path == root or root in path.parents:
+                return True
+        return False
+
     def issue_lease(
         self,
         task_id: str,
@@ -131,42 +192,30 @@ class LeaseAuthority:
         except Exception as exc:
             raise LeaseDenied("lease task does not exist") from exc
         spec = task["spec"]
-        approved_digest = spec.get("approved_action_digest")
         if (
             task["state"] not in {TaskStatus.APPROVED.value, TaskStatus.IN_PROGRESS.value}
-            or spec.get("approved") is not True
-            or not isinstance(approved_digest, str)
-            or not approved_digest
-            or scope_digest != approved_digest
+            or not isinstance(spec.get("scope_digest"), str)
+            or spec.get("scope_digest") != scope_digest
+            or not isinstance(spec.get("source_identity"), str)
+            or not spec.get("source_identity").strip()
+            or not isinstance(spec.get("allowed_paths"), list)
+            or not spec.get("allowed_paths")
         ):
-            raise LeaseDenied("lease is not bound to the task's current approved scope")
+            raise LeaseDenied("lease is not bound to the persisted approved task scope")
+
+        envelope = self._current_envelope(task_id)
+        if envelope is None or envelope.scope_digest != scope_digest:
+            raise LeaseDenied("trusted policy envelope is stale or invalid")
 
         try:
-            envelope = self.policy_provider.get_envelope(task_id)
-        except Exception as exc:
-            raise LeaseDenied("trusted policy envelope is unavailable") from exc
-        try:
-            envelope_expiry = _aware_utc(envelope.expires_at, "policy expiry")
-        except (AttributeError, TypeError) as exc:
-            raise LeaseDenied("policy envelope is malformed") from exc
-        if (
-            not isinstance(envelope.policy_version, str)
-            or not envelope.policy_version.strip()
-            or not isinstance(envelope.scope_digest, str)
-            or envelope.scope_digest != scope_digest
-            or not isinstance(envelope.source, str)
-            or not envelope.source.strip()
-            or not isinstance(envelope.evidence_id, str)
-            or not envelope.evidence_id.strip()
-            or envelope_expiry <= now
-        ):
-            raise LeaseDenied("policy envelope is stale or invalid")
-
-        requested = frozenset(capabilities)
+            requested = frozenset(capabilities)
+        except TypeError as exc:
+            raise LeaseDenied("lease capabilities must be an iterable of names") from exc
         if not requested or any(not isinstance(item, str) or not item.strip() for item in requested):
             raise LeaseDenied("lease capabilities must be a nonempty set of names")
         if not requested.issubset(envelope.allowed_capabilities):
             raise LeaseDenied("requested capability exceeds the policy envelope")
+        envelope_expiry = _aware_utc(envelope.expires_at, "policy expiry")
         if requested_expiry <= now or requested_expiry > envelope_expiry:
             raise LeaseDenied("lease expiry exceeds its valid policy window")
 
@@ -231,8 +280,13 @@ class LeaseAuthority:
 
             if lease["state"] != "ACTIVE" or datetime.fromisoformat(lease["expires_at"]).astimezone(timezone.utc) <= now:
                 raise LeaseDenied("lease is revoked or expired")
+            if not self._task_matches_lease(lease, dispatchable=True):
+                raise LeaseDenied("task is no longer approved for this scope")
             if capability not in json.loads(lease["capabilities_json"]):
                 raise LeaseDenied("capability is outside the lease")
+            spec = self.registry.get_task(lease["task_id"])["spec"]
+            if not self._target_in_scope(target, spec.get("allowed_paths")):
+                raise LeaseDenied("operation target is outside the task's allowed paths")
             self.conn.execute(
                 "INSERT INTO lease_operations VALUES(?,?,?,?,?,?, 'RESERVED',?,?)",
                 (
@@ -250,6 +304,9 @@ class LeaseAuthority:
     def claim_dispatch(self, lease_id: str, operation_id: str) -> bool:
         """Atomically transition a live RESERVED operation to DISPATCHING once."""
         now = self._now()
+        envelope = self._current_envelope(
+            (self.conn.execute("SELECT task_id FROM task_leases WHERE lease_id=?", (lease_id,)).fetchone() or {"task_id": ""})["task_id"]
+        )
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             lease = self.conn.execute(
@@ -261,14 +318,30 @@ class LeaseAuthority:
             if lease is None or operation is None or operation["lease_id"] != lease_id:
                 raise LeaseDenied("lease or reserved operation is missing")
             lease_expiry = datetime.fromisoformat(lease["expires_at"]).astimezone(timezone.utc)
-            if lease["state"] != "ACTIVE" or lease_expiry <= now:
+            policy_valid = (
+                envelope is not None
+                and envelope.scope_digest == lease["scope_digest"]
+                and envelope.policy_version == lease["policy_version"]
+                and operation["capability"] in envelope.allowed_capabilities
+                and operation["capability"] in json.loads(lease["capabilities_json"])
+            )
+            task_valid = self._task_matches_lease(lease, dispatchable=True)
+            if lease["state"] != "ACTIVE" or lease_expiry <= now or not policy_valid or not task_valid:
                 self.conn.execute(
                     "UPDATE lease_operations SET state='CANCELLED',updated_at=? "
                     "WHERE operation_id=? AND state='RESERVED'",
                     (now.isoformat(), operation_id),
                 )
-                if lease["state"] == "ACTIVE" and lease_expiry <= now:
-                    self.conn.execute("UPDATE task_leases SET state='EXPIRED' WHERE lease_id=?", (lease_id,))
+                if lease["state"] == "ACTIVE" and (lease_expiry <= now or not policy_valid):
+                    self.conn.execute(
+                        "UPDATE task_leases SET state=? WHERE lease_id=? AND state='ACTIVE'",
+                        ("EXPIRED" if lease_expiry <= now else "REVOKED", lease_id),
+                    )
+                    self.conn.execute(
+                        "UPDATE lease_operations SET state='CANCELLED',updated_at=? "
+                        "WHERE lease_id=? AND state='RESERVED'",
+                        (now.isoformat(), lease_id),
+                    )
                 self.conn.commit()
                 return False
             if operation["state"] != "RESERVED":
