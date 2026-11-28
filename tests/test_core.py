@@ -17,7 +17,7 @@ from glow_independence.controller import (
     validate_patch_paths,
 )
 from glow_independence.memory import OneWayMemoryAgent
-from glow_independence.models import AcceptanceStatus, AttemptStatus, TaskSpec, TaskStatus, WorkerRole
+from glow_independence.models import AcceptanceStatus, AttemptStatus, TaskSpec, TaskStatus, WorkerRole, WorkerStatus
 from glow_independence.policy import VerifiedAuthorization
 from glow_independence.registry import RegistryError, StaleUpdate, TaskRegistry
 from glow_independence.sandbox import BubblewrapSandbox, CommandResult, SandboxUnavailable
@@ -218,6 +218,26 @@ class CoreTests(unittest.TestCase):
             with self.assertRaises(RegistryError):
                 registry.begin_operation("op1", "t1", "model-call")
             registry.finish_operation("op1", "Unknown", {"reason": "simulated ambiguity"})
+            registry.close()
+
+    def test_worker_allocation_uses_a_new_id_after_interrupted_failed_run(self):
+        with tempfile.TemporaryDirectory() as temp:
+            registry = TaskRegistry(Path(temp) / "state.sqlite")
+            registry.create_task("t1", "objective", {"scope": "x"})
+            registry.transition_task("t1", TaskStatus.APPROVED, 0)
+            registry.create_attempt("a1", "t1", 1)
+            registry.transition_attempt("a1", AttemptStatus.RUNNING)
+            first = registry.create_worker("a1:test_author", "a1", "test_author",
+                                           max_concurrent=3, max_total=10)
+            self.assertEqual(first, "a1:test_author")
+            registry.transition_worker(first, WorkerStatus.APPROVED)
+            registry.transition_worker(first, WorkerStatus.RUNNING)
+            registry.transition_worker(first, WorkerStatus.FAILED, "simulated interrupted run")
+
+            replay = registry.create_worker("a1:test_author", "a1", "test_author",
+                                            max_concurrent=3, max_total=10)
+            self.assertEqual(replay, "a1:test_author:replay-2")
+            self.assertEqual(registry.worker_counts(), (0, 2))
             registry.close()
 
     def test_acceptance_requires_external_bumbleb_evidence(self):
