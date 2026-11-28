@@ -541,6 +541,37 @@ class LangGraphIntegrationTests(unittest.TestCase):
                     "src/sample.py": hashlib.sha256(b"def value():\n    return 1\n").hexdigest(),
                 })
 
+    def test_resume_after_builder_patch_and_interrupted_verification(self):
+        harness = self.make_harness(exit_codes=(0,))
+        original_run = harness.sandbox.run
+
+        def interrupt_verification(*args, **kwargs):
+            raise RuntimeError("simulated interruption during builder verification")
+
+        harness.sandbox.run = interrupt_verification
+        with self.assertRaisesRegex(RuntimeError, "during builder verification"):
+            harness.graph.invoke(harness.task_state, harness.config)
+
+        workspace_paths = list(harness.workspace_root.iterdir())
+        self.assertEqual(len(workspace_paths), 1)
+        workspace_path = workspace_paths[0]
+        implementation = workspace_path / "src" / "sample.py"
+        applied_bytes = implementation.read_bytes()
+        self.assertIn(b"return 2", applied_bytes)
+
+        harness.reopen_runtime()
+        harness.sandbox.run = original_run
+        resumed = harness.graph.invoke(None, harness.config)
+
+        self.assertEqual(implementation.read_bytes(), applied_bytes)
+        self.assertEqual(len(resumed["__interrupt__"]), 1)
+        self.assertEqual(resumed["patch_paths"], ["src/sample.py"])
+        self.assertEqual(len(harness.backend.calls), 3)
+        workspace = harness.workspace_manager.resolve(
+            workspace_path.name, harness.repo, resumed["base_revision"], harness.task.task_id,
+        )
+        self.assertEqual(harness.workspace_manager.changed_paths(workspace), ("src/sample.py",))
+
     def test_resume_after_test_patch_and_interrupted_test_execution(self):
         harness = self.make_harness(exit_codes=(1, 0, 0))
         configure_tdd_task(harness)
