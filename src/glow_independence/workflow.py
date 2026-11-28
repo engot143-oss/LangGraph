@@ -151,12 +151,17 @@ def create_graph(
 
     def preflight(state: MissionState) -> dict[str, Any]:
         task = task_from_state(state)
+        task.validate()
+        observed_source_identity = workspace_manager.source_identity(task.repository_path)
+        if observed_source_identity != task.source_identity:
+            raise GraphBuildError("source identity changed since task approval")
         scope_digest = task_scope_digest(task)
         verified_authorization = authority.authorize(task, scope_digest)
         controller.preflight(task, authorization=verified_authorization)
         expected_spec = {
             "bug_report": task.bug_report,
             "repository_path": str(task.repository_path.resolve()),
+            "source_identity": task.source_identity,
             "acceptance_criteria": list(task.acceptance_criteria),
             "allowed_paths": list(task.allowed_paths),
             "validation_commands": [list(command) for command in task.validation_commands],
@@ -288,6 +293,9 @@ def create_graph(
                 "timed_out": check.timed_out,
                 "output_truncated": check.output_truncated,
                 "expected_red_marker": task.expected_red_marker,
+                "source_identity": task.source_identity,
+                "scope_digest": task_scope_digest(task),
+                "base_revision": state["base_revision"],
                 "stdout_digest": artifacts.put_bytes(check.stdout.encode("utf-8")),
                 "stderr_digest": artifacts.put_bytes(check.stderr.encode("utf-8")),
                 "log_digest": log,
@@ -349,6 +357,9 @@ def create_graph(
                 log = artifacts.put_bytes(("STDOUT\n" + result_check.stdout + "\nSTDERR\n" + result_check.stderr).encode("utf-8"))
                 checks.append({"command": list(command), "exit_code": result_check.exit_code,
                                "timed_out": result_check.timed_out, "output_truncated": result_check.output_truncated,
+                               "source_identity": task.source_identity,
+                               "scope_digest": task_scope_digest(task),
+                               "base_revision": state["base_revision"],
                                "log_digest": log, "passed": result_check.exit_code == 0 and not result_check.timed_out and not result_check.output_truncated})
                 if not checks[-1]["passed"]:
                     break
@@ -375,6 +386,9 @@ def create_graph(
             "task_id": task_from_state(state).task_id,
             "attempt_id": state["attempt_id"],
             "patch_digest": state["patch_digest"],
+            "source_identity": task_from_state(state).source_identity,
+            "scope_digest": task_scope_digest(task_from_state(state)),
+            "base_revision": state["base_revision"],
             "patch_paths": state["patch_paths"],
             "patch_summary": state["patch_summary"],
             "patch_artifact_ref": f"artifact://sha256/{state['patch_digest']}",
