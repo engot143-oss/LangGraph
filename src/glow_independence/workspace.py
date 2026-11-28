@@ -53,7 +53,7 @@ class WorkspaceManager:
         if dirty:
             raise WorkspaceError("source working tree is dirty; preserve changes and establish a reviewed baseline first")
         base = self._git(["-C", str(source_path), "rev-parse", "HEAD"])
-        workspace_key = sha256(f"{task_id}\\0{source_path}".encode("utf-8")).hexdigest()[:16]
+        workspace_key = sha256(f"{task_id}:{source_path}".encode("utf-8")).hexdigest()[:16]
         workspace_id = f"{task_id}-{workspace_key}"
         destination = self.root / workspace_id
         if destination.exists():
