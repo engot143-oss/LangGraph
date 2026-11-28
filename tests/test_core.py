@@ -90,9 +90,9 @@ class CoreTests(unittest.TestCase):
     def test_expected_red_requires_one_assertion_failure_with_marker(self):
         valid = CommandResult(
             ("python", "-m", "unittest"), 1,
-            "FAIL: test_value (tests.test_sample.TestValue)\\n"
-            "AssertionError: expected 2, got 1\\n"
-            "Ran 1 test in 0.001s\\nFAILED (failures=1)\\n",
+            "FAIL: test_value (tests.test_sample.TestValue)\n"
+            "AssertionError: expected 2, got 1\n"
+            "Ran 1 test in 0.001s\nFAILED (failures=1)\n",
             "", False, False,
         )
         evidence = self.classify_red(valid, "expected 2, got 1")
@@ -104,7 +104,7 @@ class CoreTests(unittest.TestCase):
     def test_expected_red_rejects_marker_with_passing_tests(self):
         result = CommandResult(
             ("python", "-m", "unittest"), 0,
-            "expected failure marker\\nRan 1 test in 0.001s\\nOK\\n",
+            "expected failure marker\nRan 1 test in 0.001s\nOK\n",
             "", False, False,
         )
         evidence = self.classify_red(result, "expected failure marker")
@@ -114,9 +114,9 @@ class CoreTests(unittest.TestCase):
     def test_expected_red_rejects_marker_with_unrelated_error(self):
         result = CommandResult(
             ("python", "-m", "unittest"), 1,
-            "ERROR: test_import (tests.test_sample.TestValue)\\n"
-            "ModuleNotFoundError: expected marker printed by setup\\n"
-            "Ran 1 test in 0.001s\\nFAILED (errors=1)\\n",
+            "ERROR: test_import (tests.test_sample.TestValue)\n"
+            "ModuleNotFoundError: expected marker printed by setup\n"
+            "Ran 1 test in 0.001s\nFAILED (errors=1)\n",
             "", False, False,
         )
         evidence = self.classify_red(result, "expected marker")
@@ -124,7 +124,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(evidence["reason"], "UNRELATED_OR_INFRASTRUCTURE_FAILURE")
 
     def test_expected_red_timeout_before_or_after_marker_is_incomplete(self):
-        for output in ("", "FAIL: test_value\\nAssertionError: expected\\n"):
+        for output in ("", "FAIL: test_value\nAssertionError: expected\n"):
             with self.subTest(output=output):
                 result = CommandResult(("python",), 1, output, "", True, False)
                 evidence = self.classify_red(result, "expected")
@@ -133,7 +133,7 @@ class CoreTests(unittest.TestCase):
 
     def test_expected_red_truncated_and_malformed_results_are_not_accepted(self):
         truncated = CommandResult(
-            ("python",), 1, "FAIL: test_value\\nAssertionError: expected",
+            ("python",), 1, "FAIL: test_value\nAssertionError: expected",
             "", False, True,
         )
         malformed = CommandResult(("python",), 1, "AssertionError: expected", "", False, False)
