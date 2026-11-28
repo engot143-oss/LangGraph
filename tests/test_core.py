@@ -119,7 +119,7 @@ class CoreTests(unittest.TestCase):
             "Ran 1 test in 0.001s\\nFAILED (errors=1)\\n",
             "", False, False,
         )
-        evidence = classify_expected_red(result, "expected marker")
+        evidence = self.classify_red(result, "expected marker")
         self.assertFalse(evidence["expected_red_verified"])
         self.assertEqual(evidence["reason"], "UNRELATED_OR_INFRASTRUCTURE_FAILURE")
 
@@ -127,7 +127,7 @@ class CoreTests(unittest.TestCase):
         for output in ("", "FAIL: test_value\\nAssertionError: expected\\n"):
             with self.subTest(output=output):
                 result = CommandResult(("python",), 1, output, "", True, False)
-                evidence = classify_expected_red(result, "expected")
+                evidence = self.classify_red(result, "expected")
                 self.assertFalse(evidence["expected_red_verified"])
                 self.assertEqual(evidence["execution_status"], "TIMED_OUT")
 
@@ -138,7 +138,7 @@ class CoreTests(unittest.TestCase):
         )
         malformed = CommandResult(("python",), 1, "AssertionError: expected", "", False, False)
         for result in (truncated, malformed):
-            evidence = classify_expected_red(result, "expected")
+            evidence = self.classify_red(result, "expected")
             self.assertFalse(evidence["expected_red_verified"])
         self.assertEqual(self.classify_red(truncated, "expected")["execution_status"], "TRUNCATED")
         self.assertEqual(self.classify_red(malformed, "expected")["reason"], "MALFORMED_TEST_RESULTS")
