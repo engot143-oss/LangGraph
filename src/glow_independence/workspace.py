@@ -65,7 +65,13 @@ class WorkspaceManager:
         path = Path(relative)
         return "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}
 
-    def create(self, source: Path | str, task_id: str) -> IsolatedWorkspace:
+    def create(
+        self,
+        source: Path | str,
+        task_id: str,
+        *,
+        expected_source_identity: str | None = None,
+    ) -> IsolatedWorkspace:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", task_id):
             raise WorkspaceError("unsafe task id")
         source_path = Path(source).resolve(strict=True)
@@ -74,20 +80,44 @@ class WorkspaceManager:
         top = Path(self._git(["-C", str(source_path), "rev-parse", "--show-toplevel"])).resolve()
         if top != source_path:
             raise WorkspaceError("repository_path must be the repository root")
-        dirty = self._git(["-C", str(source_path), "status", "--porcelain", "--untracked-files=all"])
-        if dirty:
-            raise WorkspaceError("source working tree is dirty; preserve changes and establish a reviewed baseline first")
+        if expected_source_identity is not None:
+            observed_identity = self.source_identity(source_path)
+            if observed_identity != expected_source_identity:
+                raise WorkspaceError("source identity changed before workspace creation")
+        else:
+            dirty = self._git(
+                ["-C", str(source_path), "status", "--porcelain", "--untracked-files=all"]
+            )
+            if dirty:
+                raise WorkspaceError(
+                    "source working tree is dirty; preserve changes and establish a reviewed baseline first"
+                )
         base = self._git(["-C", str(source_path), "rev-parse", "HEAD"])
         workspace_key = sha256(f"{task_id}:{source_path}".encode("utf-8")).hexdigest()[:16]
         workspace_id = f"{task_id}-{workspace_key}"
         destination = self.root / workspace_id
         if destination.exists():
-            # Reuse only a valid framework workspace from an earlier preflight attempt.
-            # An incomplete or mismatched path fails closed in resolve().
-            return self.resolve(workspace_id, source_path, base, task_id)
-        self._git(["clone", "--no-hardlinks", "--local", "--", str(source_path), str(destination)])
-        self._git(["checkout", "--detach", base], cwd=destination)
-        return IsolatedWorkspace(workspace_id, destination.resolve(), source_path, base, task_id)
+            workspace = self.resolve(workspace_id, source_path, base, task_id)
+            if expected_source_identity is not None and (
+                self.source_identity(workspace.path) != expected_source_identity
+                or self.source_identity(source_path) != expected_source_identity
+            ):
+                raise WorkspaceError("workspace or source identity changed during recovery")
+            return workspace
+
+        try:
+            self._git(["clone", "--no-hardlinks", "--local", "--", str(source_path), str(destination)])
+            self._git(["checkout", "--detach", base], cwd=destination)
+            workspace = IsolatedWorkspace(workspace_id, destination.resolve(), source_path, base, task_id)
+            if expected_source_identity is not None and (
+                self.source_identity(workspace.path) != expected_source_identity
+                or self.source_identity(source_path) != expected_source_identity
+            ):
+                raise WorkspaceError("source identity changed while creating workspace")
+            return workspace
+        except Exception:
+            shutil.rmtree(destination, ignore_errors=True)
+            raise
 
     def resolve(self, workspace_id: str, source_path: Path, base_revision: str, task_id: str) -> IsolatedWorkspace:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}-[a-f0-9]{16}", workspace_id):
