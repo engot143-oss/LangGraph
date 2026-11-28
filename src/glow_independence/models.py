@@ -141,16 +141,23 @@ class ExternalReview:
     task_id: str
     attempt_id: str
     patch_digest: str
+    source_identity: str
+    scope_digest: str
     evidence: tuple[dict[str, Any], ...]
     summary: str
 
-    def validate(self, *, expected_task: str, expected_attempt: str, expected_digest: str) -> None:
+    def validate(
+        self, *, expected_task: str, expected_attempt: str, expected_digest: str,
+        expected_source_identity: str, expected_scope_digest: str,
+    ) -> None:
         if self.reviewer.lower() != "bumbleb":
             raise ValueError("independent acceptance requires BumbleB evidence")
         if self.task_id != expected_task or self.attempt_id != expected_attempt:
             raise ValueError("review is bound to a different task or attempt")
         if self.patch_digest != expected_digest:
             raise ValueError("review is bound to a different patch digest")
+        if self.source_identity != expected_source_identity or self.scope_digest != expected_scope_digest:
+            raise ValueError("review is bound to a different approved source or scope")
         if self.decision not in {"accepted", "repair_required", "rejected"}:
             raise ValueError("unsupported external review decision")
         if not self.evidence or not self.summary.strip():
