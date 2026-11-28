@@ -2,11 +2,11 @@
 
 ## Prototype evidence — PR #1
 
-The approved prototype changes are on branch `codex/p0-langgraph-runtime-ci` and remain in an open draft pull request. The current code revision is `398099b11d9c3a4c9f2f21540393775873701e98`; it is committed to the branch with no uncommitted workspace state.
+The approved prototype work is on branch `codex/p0-langgraph-runtime-ci` and remains in an open draft pull request. The reviewed code revision is `22b1f92cd7f465b8cac7255bf0f9f9762585d146`; it is committed to the branch with no uncommitted workspace state.
 
-- GitHub Actions run [46132605295](https://github.com/engot143-oss/LangGraph/actions/runs/46132605295), executed against this exact code revision: **PASS**.
+- GitHub Actions run [46132841080](https://github.com/engot143-oss/LangGraph/actions/runs/46132841080), executed against this exact code revision: **PASS**.
 - Named CI checks: pinned dependency installation, `python -m compileall -q src tests`, and `python -m unittest discover -s tests -v`.
-- Test result: **41 passed, 0 skipped**.
+- Test result: **42 passed, 0 skipped**.
 - CI runs on GitHub's Linux runner with pinned LangGraph and SQLite checkpoint dependencies. Tests use synthetic repositories and deterministic workers; no external model/provider is called.
 
 ## Capability evidence
@@ -15,19 +15,19 @@ The approved prototype changes are on branch `codex/p0-langgraph-runtime-ci` and
 |---|---|---|
 | Role-specific patch boundaries | **Implemented / Tested** | Full patch paths are validated before application. Builder and test-author mixed allowed/forbidden patches in both orders are rejected; tests compare changed paths and workspace content hashes. |
 | Patch failure atomicity | **Implemented / Tested** | A failure injected after Git applies a patch restores the workspace snapshot. Rename/copy, symlink-mode, and generated-bytecode patches are rejected; deletions are path-checked. Existing symlink traversal is blocked. |
-| Expected-red gate | **Implemented / Tested** | Completed Python unittest output must show exactly one assertion failure with the approved marker inside that failure record. Passing runs, unrelated errors, timeouts, truncated output, and malformed results do not authorize the builder. Evidence separates outcome, execution status, gate status, and reason, and keeps bounded outputs in content-addressed artifacts. The parser is scoped to standard unittest output. |
+| Expected-red gate | **Implemented / Tested** | Completed Python unittest output must show exactly one assertion failure, with the approved marker on its `AssertionError` line. Passing runs, unrelated errors, timeouts, truncated output, markers printed outside the assertion, and malformed results do not authorize the builder. Outcome, execution status, gate status, and reason are separate; bounded output is retained in content-addressed artifacts. The parser is scoped to standard unittest output. |
 | Source and scope binding | **Implemented / Tested** | Approval binds a clean source identity derived from HEAD and its Git tree. Changed or dirty sources are rejected before authorization. Red evidence, worker context, checks, checkpointed task state, and external review carry the source identity and scope digest; review must echo both. |
-| Patch replay and worker replay | **Implemented / Tested** | An already-applied patch is recognized through reverse-apply validation. Tests simulate interruption after both test-author and builder patches are applied, reopen the SQLite-backed graph, and verify that the patch remains intact and workflow resumes with new bounded worker/operation IDs. |
+| Patch and worker replay | **Implemented / Tested** | Already-applied patches are recognized through reverse-apply validation. Tests interrupt after both test-author and builder patches are applied, reopen the SQLite-backed graph, and verify that the patch stays intact and the workflow resumes using new bounded worker/operation IDs. |
 | Repair budget across checkpoint reopen | **Implemented / Tested** | A review-required repair survives SQLite close/reopen; the stored repair count remains 1 and prior worker calls are not repeated. The repair-limit test blocks after the configured number of failed attempts. Restart specifically at the exhausted limit remains unverified. |
-| Bytecode handling | **Implemented / Tested** | Change and patch accounting excludes `.pyc`, `.pyo`, and `__pycache__`; agent patches to those paths are rejected. Python cache output is redirected to sandbox `/tmp`. Tests verify that bytecode does not hide source changes. |
-| Process kill during Git patch application | **Unverified** | Exceptions after an applied patch roll back, and completed patches replay safely after checkpoint loss. A hard process termination mid-`git apply` is not fault-injected. |
+| Bytecode handling | **Implemented / Tested** | Change and patch accounting excludes `.pyc`, `.pyo`, and `__pycache__`; agent patches to those paths are rejected. Python cache output is redirected to sandbox `/tmp`. Tests verify bytecode does not hide source changes. |
+| Process kill during Git patch application | **Unverified** | Exceptions after a patch is applied roll back, and completed patches replay safely after checkpoint loss. A hard process termination mid-`git apply` is not fault-injected. |
 | Bubblewrap isolation on a real host | **Unverified** | CI checks command construction and uses controlled synthetic subprocess fixtures; it does not establish Bubblewrap isolation on the target host. |
 | Windows isolation | **Unverified** | No Windows sandbox is included or exercised. |
 | Production integrations | **Unverified / Not implemented** | AVA authorization adapter, authenticated BumbleB transport, deployment workflow, and memory-service connection remain outside this prototype. |
 
 ## Review gates
 
-The evidence supports review of the **defined synthetic prototype scope**, subject to the remaining recovery limit above. It does not establish production readiness. The pull request remains draft and unmerged.
+The evidence supports review of the **defined synthetic prototype scope**, subject to the remaining recovery limits above. It does not establish production readiness. The pull request remains draft and unmerged.
 
 Remaining high-value checks:
 
