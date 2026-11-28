@@ -73,6 +73,15 @@ class TaskLeaseTests(unittest.TestCase):
         self.assertEqual(lease.policy_version, "test-policy-1")
         self.assertEqual(lease.capabilities, frozenset({"read_repo"}))
 
+    def test_issue_rejects_capability_without_action_binding(self) -> None:
+        with self.assertRaises(LeaseDenied):
+            self.authority.issue_lease(
+                "task-1",
+                scope_digest=self.digest,
+                capabilities={"run_tests"},
+                expires_at=self.now + timedelta(minutes=30),
+            )
+
     def test_issue_rejects_mismatched_task_or_policy_scope(self) -> None:
         with self.assertRaises(LeaseDenied):
             self.authority.issue_lease(
