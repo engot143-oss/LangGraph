@@ -57,8 +57,8 @@ class TaskSpec:
     objective: str
     bug_report: str
     repository_path: Path
-    source_identity: str | None = None
     acceptance_criteria: tuple[str, ...]
+    source_identity: str | None = None
     allowed_paths: tuple[str, ...] = ()
     validation_commands: tuple[tuple[str, ...], ...] = ()
     test_paths: tuple[str, ...] = ()
