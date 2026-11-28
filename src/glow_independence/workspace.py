@@ -6,8 +6,8 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
-from uuid import uuid4
 
 from .controller import validate_patch_paths
 
@@ -53,14 +53,19 @@ class WorkspaceManager:
         if dirty:
             raise WorkspaceError("source working tree is dirty; preserve changes and establish a reviewed baseline first")
         base = self._git(["-C", str(source_path), "rev-parse", "HEAD"])
-        workspace_id = f"{task_id}-{uuid4().hex[:10]}"
+        workspace_key = sha256(f"{task_id}\\0{source_path}".encode("utf-8")).hexdigest()[:16]
+        workspace_id = f"{task_id}-{workspace_key}"
         destination = self.root / workspace_id
+        if destination.exists():
+            # Reuse only a valid framework workspace from an earlier preflight attempt.
+            # An incomplete or mismatched path fails closed in resolve().
+            return self.resolve(workspace_id, source_path, base, task_id)
         self._git(["clone", "--no-hardlinks", "--local", "--", str(source_path), str(destination)])
         self._git(["checkout", "--detach", base], cwd=destination)
         return IsolatedWorkspace(workspace_id, destination.resolve(), source_path, base, task_id)
 
     def resolve(self, workspace_id: str, source_path: Path, base_revision: str, task_id: str) -> IsolatedWorkspace:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}-[a-f0-9]{10}", workspace_id):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}-[a-f0-9]{16}", workspace_id):
             raise WorkspaceError("invalid framework workspace id")
         path = (self.root / workspace_id).resolve(strict=True)
         if path.parent != self.root:
