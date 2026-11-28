@@ -45,8 +45,9 @@ TEST_PATCH = """diff --git a/tests/test_sample.py b/tests/test_sample.py
 new file mode 100644
 --- /dev/null
 +++ b/tests/test_sample.py
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
 +import sys
++import unittest
 +sys.path.insert(0, "src")
 +from sample import value
 +
