@@ -402,7 +402,7 @@ manager.apply_patch(workspace, patch_path.read_text(encoding="utf-8"), ("src/",)
             finally:
                 if process.poll() is None:
                     process.kill()
-                process.wait(timeout=5)
+                process.communicate(timeout=5)
             self.assertNotEqual(process.returncode, 0)
 
             recovered = manager.resolve(workspace.workspace_id, source, workspace.base_revision, workspace.task_id)
