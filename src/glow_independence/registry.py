@@ -121,6 +121,21 @@ class TaskRegistry:
         result["spec"] = json.loads(result.pop("spec_json"))
         return result
 
+    def get_attempt(self, attempt_id: str) -> dict[str, Any]:
+        row = self.conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        if row is None:
+            raise RegistryError(f"unknown attempt: {attempt_id}")
+        result = dict(row)
+        result["result"] = json.loads(result.pop("result_json")) if result.get("result_json") else None
+        return result
+
+    def has_acceptance(self, task_id: str, attempt_id: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM acceptances WHERE task_id=? AND attempt_id=? LIMIT 1",
+            (task_id, attempt_id),
+        ).fetchone()
+        return row is not None
+
     def transition_task(self, task_id: str, new_state: TaskStatus, expected_version: int) -> int:
         current = self.get_task(task_id)
         if current["version"] != expected_version:

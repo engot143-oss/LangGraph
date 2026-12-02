@@ -90,6 +90,7 @@ class MissionState(TypedDict, total=False):
     task: dict[str, Any]
     ava_state: str
     task_state: str
+    registry_task_state: str
     task_version: int
     attempt_id: str
     attempt_number: int
@@ -393,7 +394,83 @@ def create_graph(
             registry.transition_worker(worker_id, WorkerStatus.FAILED, type(exc).__name__)
             raise
 
+    def reconcile_review_checkpoint(state: MissionState, task: TaskSpec) -> dict[str, Any] | None:
+        """Fail closed if the paused review checkpoint disagrees with durable registry state."""
+        task_id = task.task_id
+        attempt_id = state.get("attempt_id")
+        task_record = registry.get_task(task_id)
+        reasons: list[str] = []
+        if task_record["state"] != TaskStatus.IN_PROGRESS.value:
+            reasons.append(f"registry task state is {task_record['state']}")
+        if state.get("task_state") != TaskStatus.IN_PROGRESS.value:
+            reasons.append(f"checkpoint task state is {state.get('task_state', 'missing')}")
+        if task_record["spec"].get("scope_digest") != task_scope_digest(task):
+            reasons.append("registry task scope digest differs from checkpoint task")
+        if not attempt_id:
+            reasons.append("checkpoint attempt ID is missing")
+            attempt = None
+        else:
+            try:
+                attempt = registry.get_attempt(attempt_id)
+            except RegistryError:
+                attempt = None
+                reasons.append("registry attempt is missing")
+        if attempt is not None:
+            if attempt["task_id"] != task_id:
+                reasons.append("registry attempt belongs to another task")
+            if attempt["sequence"] != state.get("attempt_number"):
+                reasons.append("registry attempt sequence differs from checkpoint")
+            if attempt["state"] != AttemptStatus.SUBMITTED.value:
+                reasons.append(f"registry attempt state is {attempt['state']}")
+            result = attempt.get("result") or {}
+            if result.get("patch_digest") != state.get("patch_digest"):
+                reasons.append("registry attempt patch digest differs from checkpoint")
+            if set(result.get("paths", ())) != set(state.get("patch_paths", ())):
+                reasons.append("registry attempt patch paths differ from checkpoint")
+            if registry.has_acceptance(task_id, attempt_id):
+                reasons.append("registry has an acceptance absent from the paused checkpoint")
+        if not reasons:
+            return None
+
+        reason = "; ".join(reasons)
+        registry_task_state = task_record["state"]
+        if task_record["state"] in {
+            TaskStatus.PROPOSED.value,
+            TaskStatus.APPROVED.value,
+            TaskStatus.IN_PROGRESS.value,
+        }:
+            registry.transition_task(task_id, TaskStatus.BLOCKED, task_record["version"])
+            registry_task_state = TaskStatus.BLOCKED.value
+        event_id = f"{task_id}:checkpoint-reconciliation:{attempt_id or 'missing'}"
+        registry.append_event(
+            event_id,
+            task_id,
+            "checkpoint_reconciliation_blocked",
+            {
+                "attempt_id": attempt_id,
+                "checkpoint_patch_digest": state.get("patch_digest"),
+                "registry_attempt_state": attempt["state"] if attempt else "MISSING",
+                "registry_task_state": registry_task_state,
+                "reasons": reasons,
+            },
+        )
+        return {
+            "task_state": TaskStatus.BLOCKED.value,
+            "registry_task_state": registry_task_state,
+            "outcome": "reconciliation_blocked",
+            "error": f"checkpoint/registry reconciliation blocked: {reason}",
+            "events": [{
+                "event_id": event_id,
+                "kind": "checkpoint_reconciliation_blocked",
+                "reason": reason,
+            }],
+        }
+
     def request_external_review(state: MissionState) -> dict[str, Any]:
+        task = task_from_state(state)
+        reconciliation = reconcile_review_checkpoint(state, task)
+        if reconciliation is not None:
+            return reconciliation
         # interrupt must be first; resume re-enters this node from its beginning.
         packet = {
             "reviewer": "BumbleB",

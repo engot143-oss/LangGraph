@@ -654,6 +654,67 @@ class LangGraphIntegrationTests(unittest.TestCase):
             1,
         )
 
+    def test_registry_checkpoint_mismatch_blocks_before_review_side_effects(self):
+        harness = self.make_harness()
+        paused = harness.graph.invoke(harness.task_state, harness.config)
+        packet = paused["__interrupt__"][0].value
+        self.assertEqual(packet["attempt_id"], "integration-001-attempt-1")
+        self.assertEqual(len(harness.backend.calls), 2)
+        self.assertEqual(harness.sandbox.calls, 1)
+
+        with harness.registry.conn:
+            harness.registry.conn.execute(
+                "UPDATE attempts SET state='Failed' WHERE attempt_id=?",
+                (packet["attempt_id"],),
+            )
+        harness.reopen_runtime()
+
+        recovered = harness.graph.invoke(None, harness.config)
+
+        self.assertEqual(recovered["task_state"], "Blocked")
+        self.assertEqual(recovered["registry_task_state"], "Blocked")
+        self.assertIn("checkpoint/registry reconciliation", recovered["error"])
+        self.assertEqual(harness.registry.get_task(harness.task.task_id)["state"], "Blocked")
+        self.assertEqual(len(harness.backend.calls), 2, "mismatch must not dispatch workers again")
+        self.assertEqual(harness.sandbox.calls, 1, "mismatch must not rerun sandbox checks")
+        self.assertEqual(
+            harness.registry.conn.execute("SELECT COUNT(*) FROM acceptances").fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            harness.registry.conn.execute(
+                "SELECT COUNT(*) FROM events WHERE kind='checkpoint_reconciliation_blocked'"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_terminal_registry_state_is_preserved_and_exposed_on_checkpoint_mismatch(self):
+        harness = self.make_harness()
+        paused = harness.graph.invoke(harness.task_state, harness.config)
+        packet = paused["__interrupt__"][0].value
+        self.assertEqual(packet["attempt_id"], "integration-001-attempt-1")
+
+        with harness.registry.conn:
+            harness.registry.conn.execute(
+                "UPDATE tasks SET state='Completed' WHERE task_id=?",
+                (harness.task.task_id,),
+            )
+        harness.reopen_runtime()
+
+        recovered = harness.graph.invoke(None, harness.config)
+
+        self.assertEqual(recovered["task_state"], "Blocked")
+        self.assertEqual(recovered["registry_task_state"], "Completed")
+        self.assertIn("registry task state is Completed", recovered["error"])
+        self.assertEqual(harness.registry.get_task(harness.task.task_id)["state"], "Completed")
+        self.assertEqual(len(harness.backend.calls), 2, "mismatch must not dispatch workers again")
+        self.assertEqual(harness.sandbox.calls, 1, "mismatch must not rerun sandbox checks")
+        event = harness.registry.conn.execute(
+            "SELECT payload_json FROM events WHERE kind='checkpoint_reconciliation_blocked'"
+        ).fetchone()
+        self.assertIsNotNone(event)
+        self.assertRegex(event[0], r'"registry_task_state":\s*"Completed"')
+
     def test_mismatched_review_digest_is_rejected_without_acceptance(self):
         harness = self.make_harness()
         interrupted = harness.graph.invoke(harness.task_state, harness.config)
